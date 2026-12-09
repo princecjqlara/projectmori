@@ -161,141 +161,66 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
     }
   }
 }
-export async function runTick() {
-  // One worker across processes; advisory lock is held on a dedicated session.
+type WorkerJob = "recover" | "webhooks" | "touchpoints" | "sync";
+
+async function withWorkerLock<T>(job: () => Promise<T>): Promise<T | { busy: true }> {
   const lock = await pool.connect();
-  const acquired = (
-    await lock.query(
-      "select pg_try_advisory_lock(hashtext('mori_worker')) as ok",
-    )
-  ).rows[0].ok;
-  if (!acquired) {
-    lock.release();
-    return { busy: true };
+  const acquired = (await lock.query("select pg_try_advisory_lock(hashtext('mori_worker')) as ok")).rows[0].ok;
+  if (!acquired) { lock.release(); return { busy: true }; }
+  try { return await job(); }
+  finally { await lock.query("select pg_advisory_unlock(hashtext('mori_worker'))"); lock.release(); }
+}
+
+export async function recoverInterruptedWork() {
+  await pool.query("update mori_touchpoints set status='needs_human',reason='Worker interrupted; check delivery before retrying' where status='sending' and scheduled_at<now()-interval '15 minutes'");
+  await pool.query("update mori_webhook_events set status='failed',error='Worker interrupted; inspect messages before replaying' where status='processing' and updated_at<now()-interval '15 minutes'");
+  await pool.query("update mori_messages set status='needs_review' where direction='outbound' and status='sending' and sent_at<now()-interval '15 minutes'");
+  return { recovered: true };
+}
+
+export async function processWebhookBatch(limit = 50) {
+  let events = 0;
+  const pending = await pool.query<{ id: string; payload: Payload }>("select id,payload from mori_webhook_events where status='pending' order by created_at limit $1", [limit]);
+  for (const row of pending.rows) {
+    await pool.query("update mori_webhook_events set status='processing',attempts=attempts+1,updated_at=now() where id=$1", [row.id]);
+    try { for (const entry of row.payload.entry) for (const event of entry.messaging || []) await ingestFacebookEvent(entry.id, event); await pool.query("update mori_webhook_events set status='done',updated_at=now() where id=$1", [row.id]); events++; }
+    catch { await pool.query("update mori_webhook_events set status='failed',error='Processing failed; inspect before replaying',updated_at=now() where id=$1", [row.id]); }
   }
-  let events = 0,
-    sent = 0;
-  try {
-    // A crash after an external send is ambiguous: route to human, never replay automatically.
-    await pool.query(
-      "update mori_touchpoints set status='needs_human',reason='Worker interrupted; check delivery before retrying' where status='sending' and scheduled_at<now()-interval '15 minutes'",
-    );
-    await pool.query(
-      "update mori_webhook_events set status='failed',error='Worker interrupted; inspect messages before replaying' where status='processing' and updated_at<now()-interval '15 minutes'",
-    );
-    await pool.query(
-      "update mori_messages set status='needs_review' where direction='outbound' and status='sending' and sent_at<now()-interval '15 minutes'",
-    );
-    const pending = await pool.query<{ id: string; payload: Payload }>(
-      "select id,payload from mori_webhook_events where status='pending' order by created_at limit 50",
-    );
-    for (const row of pending.rows) {
-      await pool.query(
-        "update mori_webhook_events set status='processing',attempts=attempts+1,updated_at=now() where id=$1",
-        [row.id],
-      );
-      try {
-        for (const entry of row.payload.entry)
-          for (const event of entry.messaging || [])
-            await ingestFacebookEvent(entry.id, event);
-        await pool.query(
-          "update mori_webhook_events set status='done',updated_at=now() where id=$1",
-          [row.id],
-        );
-        events++;
-      } catch {
-        await pool.query(
-          "update mori_webhook_events set status='failed',error='Processing failed; inspect before replaying',updated_at=now() where id=$1",
-          [row.id],
-        );
-      }
-    }
-    const due = await pool.query<Touchpoint & { tenant_id: string }>(
-      "select * from mori_touchpoints where status='scheduled' and scheduled_at<=now() order by scheduled_at limit 50",
-    );
-    for (const tp of due.rows) {
-      const contact = (
-        await pool.query<Contact>(
-          "select * from mori_contacts where tenant_id=$1 and id=$2",
-          [tp.tenant_id, tp.contact_id],
-        )
-      ).rows[0];
-      const tenant = (
-        await pool.query<Tenant>("select * from mori_tenants where id=$1", [
-          tp.tenant_id,
-        ])
-      ).rows[0];
-      if (!tenant || !contact || !tenant.bot_enabled) continue;
-      const stopped =
-        contact.opted_out ||
-        contact.stage === "converted" ||
-        ["stopped", "human"].includes(contact.bot_state);
-      const permission = messagePermission(
-        contact,
-        "bot",
-        Date.now(),
-        process.env.FACEBOOK_AD_WINDOW_ENABLED === "true",
-      );
-      if (
-        stopped ||
-        !permission.allowed ||
-        Date.now() - Date.parse(tp.scheduled_at) > 3 * 3600000
-      ) {
-        await pool.query(
-          "update mori_touchpoints set status=$2,reason=$3 where id=$1",
-          [
-            tp.id,
-            stopped ? "cancelled" : "needs_human",
-            stopped
-              ? "Contact converted, opted out, or in human care"
-              : !permission.allowed
-                ? permission.reason
-                : "Scheduled time passed by more than three hours",
-          ],
-        );
-        continue;
-      }
-      await pool.query(
-        "update mori_touchpoints set status='sending' where id=$1",
-        [tp.id],
-      );
-      try {
-        await sendMessage(pool, tenant.id, contact, tp.template, "bot");
-        await pool.query(
-          "update mori_touchpoints set status='sent' where id=$1",
-          [tp.id],
-        );
-        sent++;
-      } catch {
-        await pool.query(
-          "update mori_touchpoints set status='needs_human',reason='Delivery failed or uncertain; inspect before retrying' where id=$1",
-          [tp.id],
-        );
-      }
-    }
-    const tenants = (await pool.query<Tenant>("select * from mori_tenants"))
-      .rows;
-    for (const tenant of tenants) {
-      const last = await pool.query(
-        "select max(created_at) as latest from mori_audit where tenant_id=$1 and action='facebook.sync_tick'",
-        [tenant.id],
-      );
-      if (
-        last.rows[0].latest &&
-        Date.now() - Date.parse(last.rows[0].latest) < 3600000
-      )
-        continue;
-      try {
-        await syncAds(tenant, null);
-        await optimizeAds(tenant);
-        await audit(pool, tenant.id, null, "facebook.sync_tick");
-      } catch {
-        await audit(pool, tenant.id, null, "facebook.sync_failed");
-      }
-    }
-    return { events, sent };
-  } finally {
-    await lock.query("select pg_advisory_unlock(hashtext('mori_worker'))");
-    lock.release();
+  return { events };
+}
+
+export async function processTouchpointBatch(limit = 50) {
+  let sent = 0;
+  const due = await pool.query<Touchpoint & { tenant_id: string }>("select * from mori_touchpoints where status='scheduled' and scheduled_at<=now() order by scheduled_at limit $1", [limit]);
+  for (const tp of due.rows) {
+    const contact = (await pool.query<Contact>("select * from mori_contacts where tenant_id=$1 and id=$2", [tp.tenant_id, tp.contact_id])).rows[0];
+    const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tp.tenant_id])).rows[0];
+    if (!tenant || !contact || !tenant.bot_enabled) continue;
+    const stopped = contact.opted_out || contact.stage === "converted" || ["stopped", "human"].includes(contact.bot_state);
+    const permission = messagePermission(contact, "bot", Date.now(), process.env.FACEBOOK_AD_WINDOW_ENABLED === "true");
+    if (stopped || !permission.allowed || Date.now() - Date.parse(tp.scheduled_at) > 3 * 3600000) { await pool.query("update mori_touchpoints set status=$2,reason=$3 where id=$1", [tp.id, stopped ? "cancelled" : "needs_human", stopped ? "Contact converted, opted out, or in human care" : !permission.allowed ? permission.reason : "Scheduled time passed by more than three hours"]); continue; }
+    await pool.query("update mori_touchpoints set status='sending' where id=$1", [tp.id]);
+    try { await sendMessage(pool, tenant.id, contact, tp.template, "bot"); await pool.query("update mori_touchpoints set status='sent' where id=$1", [tp.id]); sent++; }
+    catch { await pool.query("update mori_touchpoints set status='needs_human',reason='Delivery failed or uncertain; inspect before retrying' where id=$1", [tp.id]); }
   }
+  return { sent };
+}
+
+export async function syncTenantBatch() {
+  let synced = 0;
+  for (const tenant of (await pool.query<Tenant>("select * from mori_tenants")).rows) {
+    const last = await pool.query("select max(created_at) as latest from mori_audit where tenant_id=$1 and action='facebook.sync_tick'", [tenant.id]);
+    if (last.rows[0].latest && Date.now() - Date.parse(last.rows[0].latest) < 3600000) continue;
+    try { await syncAds(tenant, null); await optimizeAds(tenant); await audit(pool, tenant.id, null, "facebook.sync_tick"); synced++; }
+    catch { await audit(pool, tenant.id, null, "facebook.sync_failed"); }
+  }
+  return { synced };
+}
+
+export async function runWorkerJob(job: WorkerJob = "webhooks") {
+  return withWorkerLock(async () => job === "recover" ? recoverInterruptedWork() : job === "webhooks" ? processWebhookBatch() : job === "touchpoints" ? processTouchpointBatch() : syncTenantBatch());
+}
+
+export async function runTick() {
+  return withWorkerLock(async () => { await recoverInterruptedWork(); const webhooks = await processWebhookBatch(); const touchpoints = await processTouchpointBatch(); const sync = await syncTenantBatch(); return { events: webhooks.events, sent: touchpoints.sent, synced: sync.synced }; });
 }

@@ -1,5 +1,5 @@
 import { safeEqual } from "@/server/crypto";
-import { runTick } from "@/server/worker";
+import { runWorkerJob } from "@/server/worker";
 import { api } from "@/server/auth";
 export const runtime = "nodejs";
 export async function POST(request: Request) {
@@ -11,5 +11,5 @@ export async function POST(request: Request) {
     )
   )
     return new Response("Unauthorized", { status: 401 });
-  return api(runTick);
+  return api(() => runWorkerJob(new URL(request.url).searchParams.get("job") as "recover" | "webhooks" | "touchpoints" | "sync" || "webhooks"));
 }
