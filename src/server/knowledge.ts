@@ -1,6 +1,33 @@
 import type { DB } from "./db";
 import { decide, chosen, yes } from "./jev";
-export function chunkText(text: string, size = 1400, overlap = 180) {
+
+const DEFAULT_MAX_CHUNKS = 512;
+const MAX_CONFIGURED_CHUNKS = 1000;
+
+function boundedPositiveInt(value: string | undefined, fallback: number, max: number) {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0
+    ? Math.min(parsed, max)
+    : fallback;
+}
+
+export const knowledgeProcessingLimits = {
+  maxFileBytes: 10 * 1024 * 1024,
+  maxTextCharacters: 600_000,
+  maxChunks: boundedPositiveInt(
+    process.env.KNOWLEDGE_MAX_CHUNKS,
+    DEFAULT_MAX_CHUNKS,
+    MAX_CONFIGURED_CHUNKS,
+  ),
+};
+
+export function chunkText(
+  text: string,
+  size = 1400,
+  overlap = 180,
+  maxChunks = knowledgeProcessingLimits.maxChunks,
+) {
+  const boundedMaxChunks = boundedPositiveInt(String(maxChunks), 1, MAX_CONFIGURED_CHUNKS);
   const clean = text
     .replace(/\u0000/g, "")
     .replace(/\r\n/g, "\n")
@@ -15,13 +42,14 @@ export function chunkText(text: string, size = 1400, overlap = 180) {
     }
     const chunk = clean.slice(start, end).trim();
     if (chunk) chunks.push(chunk);
+    if (chunks.length >= boundedMaxChunks) break;
     if (end === clean.length) break;
     start = Math.max(start + 1, end - overlap);
   }
   return chunks;
 }
 export async function extractKnowledge(file: File) {
-  if (file.size > 10 * 1024 * 1024)
+  if (file.size > knowledgeProcessingLimits.maxFileBytes)
     throw new Error("Knowledge files must be smaller than 10 MB.");
   const buffer = Buffer.from(await file.arrayBuffer());
   const ext = file.name.split(".").pop()?.toLowerCase();
@@ -42,7 +70,7 @@ export async function extractKnowledge(file: File) {
     throw new Error(
       "No readable text was found. Scanned PDFs need OCR before upload.",
     );
-  if (text.length > 600000)
+  if (text.length > knowledgeProcessingLimits.maxTextCharacters)
     throw new Error(
       "The extracted text exceeds the 600,000 character limit. Split the document.",
     );

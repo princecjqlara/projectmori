@@ -38,3 +38,8 @@ it("keeps text overlap and rejects unsupported or empty files", async () => {
     "Upload a PDF",
   );
 });
+
+it("bounds chunk count to prevent oversized indexing work", () => {
+  const chunks = chunkText("word ".repeat(20_000), 20, 0, 3);
+  expect(chunks).toHaveLength(3);
+});
