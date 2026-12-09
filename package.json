@@ -15,6 +15,7 @@
     "test:autofill:live": "tsx scripts/verify-autofill.ts",
     "db:migrate": "tsx scripts/migrate.ts",
     "doctor": "tsx scripts/doctor.ts",
+    "doctor:facebook": "tsx scripts/verify-facebook.ts",
     "worker": "tsx scripts/worker.ts",
     "supabase:init": "supabase init",
     "supabase:link": "supabase link --project-ref qbfizfgytzcuwydjbate"

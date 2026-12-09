@@ -49,6 +49,7 @@ import {
 import { evaluateAd, aggregateMetrics, cohortMetrics } from "@/lib/domain";
 import type { Member, IntakeField } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
+import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
 
 export function AdsView() {
   const { data, mutate, busy, notify } = useApp();
@@ -869,8 +870,15 @@ function MemberForm({
   );
 }
 
-export function SettingsView() {
+export function SettingsView({ connectionNotice }: { connectionNotice?: FacebookConnectionNotice | null }) {
   const { data, mutate, busy, notify } = useApp();
+  const lastConnection = data.audit.find(event => ["facebook.connected", "facebook.partial", "facebook.failed"].includes(event.action));
+  const savedNotice = lastConnection ? facebookConnectionNotice(new URLSearchParams({
+    facebook: lastConnection.action.slice("facebook.".length),
+    facebook_issues: Array.isArray(lastConnection.details.issues)
+      ? lastConnection.details.issues.filter((issue): issue is string => typeof issue === "string").join(",") : "",
+  })) : null;
+  const facebookNotice = connectionNotice || savedNotice;
   const admin = data.tenant.role !== "member";
   const [name, setName] = useState(data.tenant.name),
     [timezone, setTimezone] = useState(data.tenant.timezone),
@@ -884,7 +892,10 @@ export function SettingsView() {
     ),
     [templates, setTemplates] = useState([...data.tenant.followup_templates]);
   const [newPassword, setNewPassword] = useState("");
+  const [connecting, setConnecting] = useState(false);
   async function connect() {
+    if (connecting) return;
+    setConnecting(true);
     try {
       const { data: session } = await supabase().auth.getSession();
       const response = await fetch("/api/facebook/connect", {
@@ -902,6 +913,7 @@ export function SettingsView() {
         e instanceof Error ? e.message : "Could not start Facebook connection.",
         "error",
       );
+      setConnecting(false);
     }
   }
   async function save(body: Record<string, unknown>) {
@@ -992,12 +1004,15 @@ export function SettingsView() {
                     : "Connect your business accounts"}
                 </small>
               </div>
-              <Button disabled={!admin} onClick={() => void connect()}>
-                {data.resources.length
+              <Button disabled={!admin || connecting} onClick={() => void connect()}>
+                {connecting ? "Connecting…" : data.resources.length
                   ? "Connect or refresh"
                   : "Connect Facebook"}
               </Button>
             </div>
+            {facebookNotice && <p role="status" className={facebookNotice.tone === "error" ? "form-error" : "setting-help"}>
+              {facebookNotice.message}
+            </p>}
             {data.resources.map((r) => (
               <div className="connected-resource" key={r.id}>
                 <span className="connection-dot connected" />

@@ -5,6 +5,16 @@ import { HttpError } from "./auth";
 import { messagePermission } from "@/lib/domain";
 import type { Contact } from "@/lib/types";
 export const graphVersion = () => process.env.FACEBOOK_GRAPH_VERSION || "v27.0";
+export class FacebookGraphError extends HttpError {
+  public facebookCode?: number;
+  public facebookSubcode?: number;
+  constructor(public httpStatus: number, error?: { code?: unknown; error_subcode?: unknown }) {
+    const code = typeof error?.code === "number" ? error.code : undefined;
+    super(502, `Facebook request failed (code ${code ?? httpStatus}). Check app permissions and the connected account.`);
+    this.facebookCode = code;
+    this.facebookSubcode = typeof error?.error_subcode === "number" ? error.error_subcode : undefined;
+  }
+}
 export async function graph<T = Record<string, unknown>>(
   path: string,
   token: string,
@@ -32,10 +42,7 @@ export async function graph<T = Record<string, unknown>>(
   });
   const json = await response.json();
   if (!response.ok || json.error)
-    throw new HttpError(
-      502,
-      `Facebook request failed (code ${json.error?.code || response.status}). Check app permissions and the connected account.`,
-    );
+    throw new FacebookGraphError(response.status, json.error);
   return json;
 }
 export async function graphPages<T>(

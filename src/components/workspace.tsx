@@ -31,6 +31,7 @@ import {
 import type { Snapshot } from "@/lib/types";
 import { getConnectivity, subscribeConnectivity, type ConnectivityStatus } from "@/lib/connectivity";
 import { hydrateSnapshot } from "@/lib/sync-engine";
+import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { AppContext } from "./context";
@@ -85,6 +86,7 @@ export default function Workspace() {
     [toast, setToast] = useState<{ message: string; tone: string } | null>(
       null,
     );
+  const [facebookNotice, setFacebookNotice] = useState<FacebookConnectionNotice | null>(null);
   const notify = useCallback((message: string, tone = "success") => {
     setToast({ message, tone });
   }, []);
@@ -95,17 +97,14 @@ export default function Workspace() {
     return subscribeConnectivity(setConnectivity);
   }, []);
   useEffect(() => {
-    const result = new URLSearchParams(window.location.search).get("facebook");
-    if (!result) return;
+    const notice = facebookConnectionNotice(new URLSearchParams(window.location.search));
+    if (!notice) return;
     setPage("settings");
-    notify(
-      result === "connected"
-        ? "Facebook accounts connected. Assign resources to your team in Team & access."
-        : "Facebook connection could not be completed. Check the app callback, permissions, and Page ownership in the setup guide.",
-      result === "connected" ? "success" : "error",
-    );
+    setFacebookNotice(notice);
+    notify(notice.message, notice.tone);
     const clean = new URL(window.location.href);
     clean.searchParams.delete("facebook");
+    clean.searchParams.delete("facebook_issues");
     window.history.replaceState({}, "", clean);
   }, [notify]);
   useEffect(() => {
@@ -483,7 +482,7 @@ export default function Workspace() {
                 {page === "ads" && <AdsView />}
                 {page === "knowledge" && <KnowledgeView />}
                 {page === "team" && <TeamView />}
-                {page === "settings" && <SettingsView />}
+                {page === "settings" && <SettingsView connectionNotice={facebookNotice} />}
                 {selected && (
                   <ContactProfile
                     contact={selected}
