@@ -29,6 +29,8 @@ import {
   Building2,
 } from "lucide-react";
 import type { Snapshot } from "@/lib/types";
+import { getConnectivity, subscribeConnectivity, type ConnectivityStatus } from "@/lib/connectivity";
+import { hydrateSnapshot } from "@/lib/sync-engine";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { AppContext } from "./context";
@@ -70,6 +72,7 @@ export default function Workspace() {
   const [page, setPage] = useState("overview"),
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
+    [connectivity, setConnectivity] = useState<ConnectivityStatus>("online"),
     [error, setError] = useState(""),
     [sidebar, setSidebar] = useState(false);
   const [createWorkspace, setCreateWorkspace] = useState(false),
@@ -87,6 +90,10 @@ export default function Workspace() {
   }, []);
   const activeWorkspace = useRef({ tenantId, userId: session?.user.id });
   activeWorkspace.current = { tenantId, userId: session?.user.id };
+  useEffect(() => {
+    setConnectivity(getConnectivity());
+    return subscribeConnectivity(setConnectivity);
+  }, []);
   useEffect(() => {
     const result = new URLSearchParams(window.location.search).get("facebook");
     if (!result) return;
@@ -179,14 +186,18 @@ export default function Workspace() {
     if (!session || !tenantId) return;
     setLoading(true);
     try {
-      const result = await request("snapshot");
+      const result = await hydrateSnapshot({ userId: session.user.id, tenantId, request });
       if (
         activeWorkspace.current.userId !== session.user.id ||
         activeWorkspace.current.tenantId !== tenantId
       )
         return;
-      setData(result);
-      setError("");
+      if (result.snapshot) {
+        setData(result.snapshot);
+        setError(result.source === "cache" ? "Offline mode: showing the latest cached workspace." : "");
+      } else {
+        throw new Error("Cannot load the workspace.");
+      }
     } catch (e) {
       if (activeWorkspace.current.userId === session.user.id && activeWorkspace.current.tenantId === tenantId)
         setError(e instanceof Error ? e.message : "Cannot load the workspace.");
@@ -424,7 +435,7 @@ export default function Workspace() {
               )}
             </div>
             <span className="topbar-divider" />
-            <Badge tone="green">Live workspace</Badge>
+            <Badge tone={connectivity === "online" ? "green" : "yellow"}>{connectivity === "online" ? "Live workspace" : "Offline cache"}</Badge>
           </div>
         </header>
         <main className="main-content">
