@@ -93,6 +93,125 @@ async function snapshot(ctx: Context) {
   };
 }
 
+// Change-log endpoints let the browser refresh deltas instead of the full snapshot.
+async function syncCursor(ctx: Context) {
+  return (await ctx.db.query(
+    "select coalesce(max(sequence),0) as sequence from mori_sync_changes where tenant_id=$1",
+    [ctx.tenant.id],
+  )).rows[0].sequence as number;
+}
+async function syncBootstrap(ctx: Context) {
+  const full = await snapshot(ctx);
+  return { ...full, sync: { cursor: await syncCursor(ctx), mode: "bootstrap" } };
+}
+async function syncChanges(ctx: Context, since: number) {
+  const { rows: changes } = await ctx.db.query(
+    "select sequence,entity_type,entity_id,operation,payload,occurred_at from mori_sync_changes where tenant_id=$1 and sequence>$2 order by sequence limit 500",
+    [ctx.tenant.id, since],
+  );
+  const cursor = await syncCursor(ctx);
+  // When the batch is full the client must keep paging; rows are never deleted by the browser.
+  return { changes, cursor, more: changes.length === 500, reset_required: false };
+}
+type MutationEnvelope = {
+  clientMutationId: string;
+  operation: string;
+  entityId: string;
+  baseVersion?: string;
+  payload: Record<string, unknown>;
+};
+const syncContactPayload = z
+  .object({
+    name: z.string().trim().min(1).max(150).optional(),
+    notes: z.string().max(20000).optional(),
+    timezone: z.string().max(100).nullable().optional(),
+  })
+  .strict();
+async function applySyncMutation(ctx: Context, envelope: MutationEnvelope) {
+  if (envelope.operation !== "contact.update")
+    throw new HttpError(400, "This change cannot be queued offline.");
+  const body = syncContactPayload.parse(envelope.payload);
+  const contact = await contactFor(ctx, envelope.entityId);
+  // A stale base version means the server row moved on; never silently overwrite it.
+  if (
+    envelope.baseVersion &&
+    String(contact.updated_at ?? "") !== envelope.baseVersion
+  )
+    throw new HttpError(409, "This contact changed on the server. Refresh and review.");
+  const entries = Object.entries(body);
+  if (!entries.length) return contact;
+  await ctx.db.query(
+    `update mori_contacts set ${entries.map(([k], i) => `${k}=$${i + 3}`).join(",")} where tenant_id=$1 and id=$2`,
+    [ctx.tenant.id, contact.id, ...entries.map(([, v]) => v)],
+  );
+  await audit(ctx.db, ctx.tenant.id, ctx.userId, "contact.updated", {
+    contact_id: contact.id,
+    source: "offline_sync",
+    fields: entries.map(([k]) => k),
+  });
+  return (await ctx.db.query(
+    "select * from mori_contacts where tenant_id=$1 and id=$2",
+    [ctx.tenant.id, contact.id],
+  )).rows[0];
+}
+async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
+  if (!Array.isArray(envelopes) || envelopes.length > 20)
+    throw new HttpError(400, "Send at most 20 queued changes per batch.");
+  const results: {
+    clientMutationId: string;
+    status: "completed" | "conflict" | "rejected";
+    error?: string;
+    row?: unknown;
+  }[] = [];
+  for (const envelope of envelopes) {
+    const key = envelope?.clientMutationId;
+    if (!key || typeof key !== "string" || key.length > 255) {
+      results.push({ clientMutationId: String(key ?? ""), status: "rejected", error: "A valid idempotency key is required." });
+      continue;
+    }
+    const prior = (
+      await ctx.db.query(
+        "select status,response from mori_sync_idempotency where tenant_id=$1 and idempotency_key=$2",
+        [ctx.tenant.id, key],
+      )
+    ).rows[0];
+    // Replaying a queued change returns the original result instead of duplicating writes.
+    if (prior?.status === "completed") {
+      results.push({ clientMutationId: key, status: "completed", row: prior.response });
+      continue;
+    }
+    try {
+      const row = await applySyncMutation(ctx, envelope);
+      await ctx.db.query(
+        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
+         values ($1,$2,$3,'completed',$4)
+         on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now()`,
+        [ctx.tenant.id, key, envelope.operation, JSON.stringify(row)],
+      );
+      results.push({ clientMutationId: key, status: "completed", row });
+    } catch (error) {
+      const message =
+        error instanceof HttpError
+          ? error.message
+          : error instanceof z.ZodError
+            ? error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
+            : "The queued change could not be applied.";
+      await ctx.db.query(
+        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
+         values ($1,$2,$3,'failed',$4)
+         on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now()`,
+        [ctx.tenant.id, key, envelope.operation, JSON.stringify({ error: message })],
+      );
+      results.push({
+        clientMutationId: key,
+        status: error instanceof HttpError && error.status === 409 ? "conflict" : "rejected",
+        error: message,
+      });
+    }
+  }
+  return { results };
+}
+
 export async function GET(request: Request, context: RouteContext) {
   const { path } = await context.params;
   return api(async () => {
@@ -110,6 +229,18 @@ export async function GET(request: Request, context: RouteContext) {
       );
     }
     if (path[0] === "snapshot") return withTenant(request, snapshot);
+    if (path[0] === "sync" && path[1] === "bootstrap")
+      return withTenant(request, syncBootstrap);
+    if (path[0] === "sync" && path[1] === "changes")
+      return withTenant(request, async (ctx) => {
+        const since = z.coerce
+          .number()
+          .int()
+          .nonnegative()
+          .default(0)
+          .parse(new URL(request.url).searchParams.get("since") ?? 0);
+        return syncChanges(ctx, since);
+      });
     throw new HttpError(404, "Endpoint not found.");
   });
 }
@@ -119,6 +250,22 @@ export async function POST(request: Request, context: RouteContext) {
   if (path[0] === "media") return uploadMedia(request);
   if (path[0] === "knowledge" && path[1] !== "search")
     return uploadKnowledge(request);
+  if (path[0] === "sync" && path[1] === "mutations")
+    return api(() =>
+      withTenant(request, async (ctx) => {
+        const envelope = z
+          .object({
+            clientMutationId: z.string().min(1).max(255),
+            operation: z.string().min(1).max(100),
+            entityId: z.string().min(1).max(100),
+            baseVersion: z.string().max(200).optional(),
+            payload: z.record(z.string(), z.unknown()).default({}),
+          })
+          .strict()
+          .parse(await request.json());
+        return syncMutations(ctx, [envelope]);
+      }),
+    );
   return api(async () => {
     if (path[0] === "workspaces") {
       const user = await getUser(request);

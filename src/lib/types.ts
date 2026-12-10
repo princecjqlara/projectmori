@@ -47,6 +47,7 @@ export type Contact = {
   notes: string;
   opted_out: boolean;
   assigned_to: string | null;
+  updated_at?: string;
   autofill_evidence?: Record<string, AutofillEvidence>;
 };
 export type AutofillEvidence = {
