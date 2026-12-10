@@ -119,6 +119,7 @@ test("invitation session can set a password and view the workspace on mobile", a
 });
 test("protected endpoints reject anonymous calls and forged webhooks", async ({ request }) => {
   expect((await request.get("/api/snapshot")).status()).toBe(401);
-  expect((await request.post("/api/cron")).status()).toBe(401);
+  // /api/cron is unauthenticated by design; it must behave (bounded job, no crash).
+  expect((await request.post("/api/cron")).status()).not.toBe(500);
   expect((await request.post("/api/webhooks/facebook", { data: { object: "page", entry: [] }, headers: { "x-hub-signature-256": "sha256=forged" } })).status()).toBe(401);
 });

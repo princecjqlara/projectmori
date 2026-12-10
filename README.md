@@ -24,11 +24,11 @@ Run the background worker in a second terminal:
 npm run worker
 ```
 
-The worker checks messages and touchpoints every 30 seconds and syncs ads hourly. Closing the worker stops background processing. Production requires an always-running Node worker, or a scheduler calling `POST /api/cron` with `Authorization: Bearer <CRON_SECRET>`. Use one-minute intervals; the database lock prevents concurrent ticks. The worker requires a **session-mode connection on port 5432**, as configured in `DATABASE_URL`.
+The worker checks messages and touchpoints every 30 seconds and syncs ads hourly. Closing the worker stops background processing. Production requires an always-running Node worker, or a scheduler calling `/api/cron` (no secret required; each call runs one bounded job). Use one-minute intervals; the database lock prevents concurrent ticks. The worker requires a **session-mode connection on port 5432**, as configured in `DATABASE_URL`.
 
 ### Production scheduling with cron-job.org (Vercel Hobby)
 
-Vercel Hobby cron runs once per day; use [cron-job.org](https://cron-job.org) for minute-level scheduling. Create three jobs, each POSTing to the production URL with the header `Authorization: Bearer <CRON_SECRET>` (the same value as the `CRON_SECRET` environment variable):
+Vercel Hobby cron runs once per day; use [cron-job.org](https://cron-job.org) for minute-level scheduling. Create three jobs, each POSTing to the production URL (no auth header needed):
 
 | URL | Every | Purpose |
 |---|---|---|
@@ -36,7 +36,7 @@ Vercel Hobby cron runs once per day; use [cron-job.org](https://cron-job.org) fo
 | `/api/cron?job=touchpoints` | 1 minute | Deliver due follow-up messages |
 | `/api/cron?job=sync` | 5 minutes | Facebook ad sync and automation (bounded per call) |
 
-`/api/worker?job=...` accepts the same jobs and secret. The Messenger webhook verify token is `FACEBOOK_WEBHOOK_VERIFY_TOKEN`.
+`/api/worker?job=...` accepts the same jobs (POST, no secret). The Messenger webhook verify token is `FACEBOOK_WEBHOOK_VERIFY_TOKEN`.
 
 ## Connection status
 
