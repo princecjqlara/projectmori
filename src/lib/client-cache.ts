@@ -38,8 +38,14 @@ export async function readCachedSnapshot(key: string): Promise<Snapshot | null> 
   } catch { return null; }
 }
 
+// Serialize identical consecutive writes: the refresh loop re-fetches often but
+// the snapshot rarely changes, and serializing a large snapshot is not free.
 export async function writeCachedSnapshot(key: string, snapshot: Snapshot): Promise<void> {
   if (typeof window === "undefined") return;
+  const serialized = JSON.stringify(snapshot);
+  let last = "";
+  try { last = window.localStorage.getItem(storageKey(key) + ":hash") || ""; } catch { /* Hash tracking is optional. */ }
+  if (last && last === serialized.slice(0, 4096) + serialized.length) return;
   const value: CachedSnapshot = { key, snapshot, savedAt: Date.now() };
   try {
     const db = await openDatabase();
@@ -49,9 +55,11 @@ export async function writeCachedSnapshot(key: string, snapshot: Snapshot): Prom
       request.onerror = () => reject(request.error);
     });
     db.close();
-    return;
   } catch { /* Use localStorage when IndexedDB is unavailable. */ }
-  try { window.localStorage.setItem(storageKey(key), JSON.stringify(value)); } catch { /* Cache is optional. */ }
+  try {
+    window.localStorage.setItem(storageKey(key), JSON.stringify(value));
+    window.localStorage.setItem(storageKey(key) + ":hash", serialized.slice(0, 4096) + serialized.length);
+  } catch { /* Cache is optional. */ }
 }
 
 export function snapshotCacheKey(userId: string, tenantId: string) {

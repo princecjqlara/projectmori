@@ -181,9 +181,10 @@ export default function Workspace() {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [session, request]);
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options: { background?: boolean } = {}) => {
     if (!session || !tenantId) return;
-    setLoading(true);
+    // Background refreshes (timer, visibility) must not flash the loading state.
+    if (!options.background) setLoading(true);
     try {
       const result = await hydrateSnapshot({ userId: session.user.id, tenantId, request });
       if (
@@ -201,14 +202,25 @@ export default function Workspace() {
       if (activeWorkspace.current.userId === session.user.id && activeWorkspace.current.tenantId === tenantId)
         setError(e instanceof Error ? e.message : "Cannot load the workspace.");
     } finally {
-      setLoading(false);
+      if (!options.background) setLoading(false);
     }
   }, [session, tenantId, request]);
   useEffect(() => {
     void refresh();
     if (session && tenantId) {
-      const timer = setInterval(() => void refresh(), 60000);
-      return () => clearInterval(timer);
+      // One timer per tab is plenty: pause while hidden and refresh on return,
+      // so background tabs stop re-fetching the workspace every minute.
+      const timer = setInterval(() => {
+        if (!document.hidden) void refresh({ background: true });
+      }, 120000);
+      const onVisible = () => {
+        if (!document.hidden) void refresh({ background: true });
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      return () => {
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange", onVisible);
+      };
     }
   }, [refresh, session, tenantId]);
   async function mutate(method: string, path: string, body?: any) {
@@ -218,7 +230,8 @@ export default function Workspace() {
         method,
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-      await refresh();
+      // Reconcile quietly; the response already reflects this mutation.
+      await refresh({ background: true });
       return result;
     } catch (e) {
       const message = e instanceof Error ? e.message : "The operation failed.";
@@ -234,7 +247,7 @@ export default function Workspace() {
       const form = new FormData();
       form.set("file", file);
       const result = await request(path, { method: "POST", body: form });
-      await refresh();
+      await refresh({ background: true });
       return result;
     } catch (e) {
       notify(e instanceof Error ? e.message : "Upload failed.", "error");

@@ -175,6 +175,12 @@ export async function recoverInterruptedWork() {
   await pool.query("update mori_touchpoints set status='needs_human',reason='Worker interrupted; check delivery before retrying' where status='sending' and scheduled_at<now()-interval '15 minutes'");
   await pool.query("update mori_webhook_events set status='failed',error='Worker interrupted; inspect messages before replaying' where status='processing' and updated_at<now()-interval '15 minutes'");
   await pool.query("update mori_messages set status='needs_review' where direction='outbound' and status='sending' and sent_at<now()-interval '15 minutes'");
+  // Retention: these tables grow on every sync/served request; sweep them each tick.
+  await pool.query("delete from mori_sync_changes where occurred_at<now()-interval '7 days'");
+  await pool.query("delete from mori_sync_idempotency where expires_at is not null and expires_at<now()");
+  await pool.query("delete from mori_webhook_events where status='done' and updated_at<now()-interval '7 days'");
+  await pool.query("delete from mori_audit where created_at<now()-interval '90 days'");
+  await pool.query("delete from mori_referrals where occurred_at<now()-interval '30 days'");
   return { recovered: true };
 }
 
@@ -206,15 +212,21 @@ export async function processTouchpointBatch(limit = 50) {
   return { sent };
 }
 
-export async function syncTenantBatch() {
+export async function syncTenantBatch(limit = 3) {
   let synced = 0;
-  for (const tenant of (await pool.query<Tenant>("select * from mori_tenants")).rows) {
-    const last = await pool.query("select max(created_at) as latest from mori_audit where tenant_id=$1 and action='facebook.sync_tick'", [tenant.id]);
-    if (last.rows[0].latest && Date.now() - Date.parse(last.rows[0].latest) < 3600000) continue;
+  // Bounded per call: one tenant's ad sync can take tens of seconds on Facebook.
+  // Ordered by the oldest successful tick so every tenant eventually gets a turn.
+  const stale = await pool.query<{ id: string }>(
+    "select t.id from mori_tenants t left join mori_audit a on a.tenant_id=t.id and a.action='facebook.sync_tick' where t.automation_enabled or t.bot_enabled group by t.id order by max(a.created_at) nulls first limit $1",
+    [limit],
+  );
+  for (const { id: tenantId } of stale.rows) {
+    const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tenantId])).rows[0];
+    if (!tenant) continue;
     try { await syncAds(tenant, null); await optimizeAds(tenant); await audit(pool, tenant.id, null, "facebook.sync_tick"); synced++; }
     catch { await audit(pool, tenant.id, null, "facebook.sync_failed"); }
   }
-  return { synced };
+  return { synced, remaining: stale.rows.length === limit };
 }
 
 export async function runWorkerJob(job: WorkerJob = "webhooks") {
@@ -222,5 +234,5 @@ export async function runWorkerJob(job: WorkerJob = "webhooks") {
 }
 
 export async function runTick() {
-  return withWorkerLock(async () => { await recoverInterruptedWork(); const webhooks = await processWebhookBatch(); const touchpoints = await processTouchpointBatch(); const sync = await syncTenantBatch(); return { events: webhooks.events, sent: touchpoints.sent, synced: sync.synced }; });
+  return withWorkerLock(async () => { await recoverInterruptedWork(); const webhooks = await processWebhookBatch(20); const touchpoints = await processTouchpointBatch(20); const sync = await syncTenantBatch(2); return { events: webhooks.events, sent: touchpoints.sent, synced: sync.synced }; });
 }

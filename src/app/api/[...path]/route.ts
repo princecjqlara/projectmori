@@ -186,9 +186,9 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
     try {
       const row = await applySyncMutation(ctx, envelope);
       await pool.query(
-        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
-         values ($1,$2,$3,'completed',$4)
-         on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now()`,
+        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
+         values ($1,$2,$3,'completed',$4, now()+interval '7 days')
+         on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
         [ctx.tenant.id, key, envelope.operation, JSON.stringify(row)],
       );
       results.push({ clientMutationId: key, status: "completed", row });
@@ -200,9 +200,9 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
             ? error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
             : "The queued change could not be applied.";
       await pool.query(
-        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
-         values ($1,$2,$3,'failed',$4)
-         on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now()`,
+        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
+         values ($1,$2,$3,'failed',$4, now()+interval '7 days')
+         on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
         [ctx.tenant.id, key, envelope.operation, JSON.stringify({ error: message })],
       );
       results.push({

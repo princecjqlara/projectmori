@@ -27,32 +27,40 @@ function writeCursor(key: string, cursor: number) {
   } catch { /* Cursor persistence is optional. */ }
 }
 
-async function fetchDeltas(key: string, options: SyncOptions, since: number) {
-  const result = (await options.request(`sync/changes?since=${since}`)) as {
-    changes: { sequence: number; entity_type: string; entity_id: string; operation: string; payload?: Record<string, unknown> | null }[];
-    cursor: number;
-    more: boolean;
-    reset_required: boolean;
-  };
-  // The cursor only advances after the batch is in hand; a later failure re-fetches it.
-  if (!result.reset_required) writeCursor(key, result.cursor);
-  return result;
-}
-
 export async function hydrateSnapshot(options: SyncOptions): Promise<SyncResult> {
   const key = snapshotCacheKey(options.userId, options.tenantId);
   const cursor = readCursor(key);
   try {
-    if (cursor > 0) {
-      // Delta path: cheaper than a full snapshot for the 60s refresh loop.
-      await fetchDeltas(key, options, cursor);
+    // Known cursor: one delta request serves the refresh; the full snapshot is
+    // only re-fetched when the server says the log no longer covers the cursor.
+    const result = (await options.request(`sync/changes?since=${cursor}`)) as {
+      changes: { sequence: number; entity_type: string; entity_id: string; operation: string; payload?: Record<string, unknown> | null }[];
+      cursor: number;
+      more: boolean;
+      reset_required: boolean;
+    };
+    if (!result.reset_required) {
+      writeCursor(key, result.cursor);
+      if (result.changes.length === 0) {
+        const cached = await readCachedSnapshot(key);
+        if (cached) return { snapshot: cached, source: "cache" };
+      }
+      return { snapshot: await readCachedSnapshot(key), source: "cache" };
     }
+    writeCursor(key, 0);
     const snapshot = (await options.request("snapshot")) as Snapshot;
     await writeCachedSnapshot(key, snapshot);
     return { snapshot, source: "server" };
   } catch {
-    const snapshot = await readCachedSnapshot(key);
-    return { snapshot, source: snapshot ? "cache" : "none" };
+    // First load (no cursor yet) or the delta path failed: take the full snapshot.
+    try {
+      const snapshot = (await options.request("snapshot")) as Snapshot;
+      await writeCachedSnapshot(key, snapshot);
+      return { snapshot, source: "server" };
+    } catch {
+      const snapshot = await readCachedSnapshot(key);
+      return { snapshot, source: snapshot ? "cache" : "none" };
+    }
   }
 }
 

@@ -62,44 +62,54 @@ export async function syncAds(tenant: Tenant, actorId: string | null) {
         }),
       },
     );
+    const adIds = new Set(ads.map((a) => a.id));
     await transaction(async (db) => {
-      for (const ad of ads) {
+      // Batch writes: one multi-row insert each instead of a round trip per row.
+      if (ads.length)
         await db.query(
-          "insert into mori_ads (tenant_id,id,account_id,name,creative_name,thumbnail_url,status,daily_budget_minor) values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (tenant_id,id) do update set name=excluded.name,creative_name=excluded.creative_name,thumbnail_url=excluded.thumbnail_url,status=excluded.status,daily_budget_minor=excluded.daily_budget_minor,updated_at=now()",
+          `insert into mori_ads (tenant_id,id,account_id,name,creative_name,thumbnail_url,status,daily_budget_minor)
+           select $1,* from unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::bigint[])
+           on conflict (tenant_id,id) do update set name=excluded.name,creative_name=excluded.creative_name,thumbnail_url=excluded.thumbnail_url,status=excluded.status,daily_budget_minor=excluded.daily_budget_minor,updated_at=now()`,
           [
             tenant.id,
-            ad.id,
-            account.id,
-            ad.name,
-            ad.creative?.name || ad.name,
-            ad.creative?.thumbnail_url || null,
-            ad.effective_status,
-            ad.adset?.daily_budget ? Number(ad.adset.daily_budget) : null,
+            ads.map((ad) => ad.id),
+            ads.map((ad) => account.id),
+            ads.map((ad) => ad.name),
+            ads.map((ad) => ad.creative?.name || ad.name),
+            ads.map((ad) => ad.creative?.thumbnail_url || null),
+            ads.map((ad) => ad.effective_status),
+            ads.map((ad) => (ad.adset?.daily_budget ? Number(ad.adset.daily_budget) : null)),
           ],
         );
-      }
-      for (const row of insights) {
-        if (!ads.some((a) => a.id === row.ad_id)) {
+      const spendRows = insights.filter((row) => {
+        if (!adIds.has(row.ad_id)) {
           warnings.push(`Skipped spend for unavailable ad ${row.ad_id}.`);
-          continue;
+          return false;
         }
+        return true;
+      });
+      if (spendRows.length)
         await db.query(
-          "insert into mori_spend (tenant_id,ad_id,day,spend_minor,impressions,clicks) values ($1,$2,$3,$4,$5,$6) on conflict (tenant_id,ad_id,day) do update set spend_minor=excluded.spend_minor,impressions=excluded.impressions,clicks=excluded.clicks,updated_at=now()",
+          `insert into mori_spend (tenant_id,ad_id,day,spend_minor,impressions,clicks)
+           select $1,* from unnest($2::text[],$3::date[],$4::bigint[],$5::bigint[],$6::bigint[])
+           on conflict (tenant_id,ad_id,day) do update set
+             spend_minor=excluded.spend_minor,impressions=excluded.impressions,clicks=excluded.clicks,updated_at=now()
+           where (mori_spend.spend_minor,mori_spend.impressions,mori_spend.clicks)
+             is distinct from (excluded.spend_minor,excluded.impressions,excluded.clicks)`,
           [
             tenant.id,
-            row.ad_id,
-            row.date_start,
-            moneyMinor(row.spend),
-            Number(row.impressions || 0),
-            Number(row.clicks || 0),
+            spendRows.map((row) => row.ad_id),
+            spendRows.map((row) => row.date_start),
+            spendRows.map((row) => moneyMinor(row.spend)),
+            spendRows.map((row) => Number(row.impressions || 0)),
+            spendRows.map((row) => Number(row.clicks || 0)),
           ],
         );
-        days++;
-      }
+      days += spendRows.length;
       await audit(db, tenant.id, actorId, "facebook.ads_synced", {
         account_id: account.id,
         ads: ads.length,
-        days: insights.length,
+        days: spendRows.length,
       });
     });
     adCount += ads.length;
@@ -112,16 +122,20 @@ export async function optimizeAds(tenant: Tenant) {
     "select * from mori_ads where tenant_id=$1 and automation_enabled=true and status='ACTIVE'",
     [tenant.id],
   );
+  if (!ads.length) return 0;
+  // Only the columns the cohort math reads, and only the rows it can use:
+  // spend for these ads in the last 3 days, contacts attributed to them.
+  const adIds = ads.map((ad) => ad.id);
   const { rows: spend } = await pool.query<AdSpend>(
-    "select * from mori_spend where tenant_id=$1",
-    [tenant.id],
+    "select id,ad_id,day,spend_minor,impressions,clicks from mori_spend where tenant_id=$1 and ad_id=any($2::text[]) and day>=(now() at time zone $3)::date-3",
+    [tenant.id, adIds, tenant.timezone],
   );
   const { rows: contacts } = await pool.query<Contact>(
-    "select * from mori_contacts where tenant_id=$1",
-    [tenant.id],
+    "select * from mori_contacts where tenant_id=$1 and source_ad_id=any($2::text[])",
+    [tenant.id, adIds],
   );
   const { rows: orders } = await pool.query<Order>(
-    "select * from mori_orders where tenant_id=$1",
+    "select id,contact_id,amount_minor,status,currency,notes,created_at,paid_at from mori_orders where tenant_id=$1",
     [tenant.id],
   );
   let paused = 0;
