@@ -94,22 +94,25 @@ async function snapshot(ctx: Context) {
 }
 
 // Change-log endpoints let the browser refresh deltas instead of the full snapshot.
-async function syncCursor(ctx: Context) {
-  return (await ctx.db.query(
+// The migration denies browser roles direct access to mori_sync_*; like planTouchpoints,
+// these read via the service pool only after withTenant verified membership and RLS
+// confirmed the snapshot data itself.
+async function syncCursor(tenantId: string) {
+  return (await pool.query(
     "select coalesce(max(sequence),0) as sequence from mori_sync_changes where tenant_id=$1",
-    [ctx.tenant.id],
+    [tenantId],
   )).rows[0].sequence as number;
 }
 async function syncBootstrap(ctx: Context) {
   const full = await snapshot(ctx);
-  return { ...full, sync: { cursor: await syncCursor(ctx), mode: "bootstrap" } };
+  return { ...full, sync: { cursor: await syncCursor(ctx.tenant.id), mode: "bootstrap" } };
 }
 async function syncChanges(ctx: Context, since: number) {
-  const { rows: changes } = await ctx.db.query(
+  const { rows: changes } = await pool.query(
     "select sequence,entity_type,entity_id,operation,payload,occurred_at from mori_sync_changes where tenant_id=$1 and sequence>$2 order by sequence limit 500",
     [ctx.tenant.id, since],
   );
-  const cursor = await syncCursor(ctx);
+  const cursor = await syncCursor(ctx.tenant.id);
   // When the batch is full the client must keep paging; rows are never deleted by the browser.
   return { changes, cursor, more: changes.length === 500, reset_required: false };
 }
@@ -170,7 +173,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
       continue;
     }
     const prior = (
-      await ctx.db.query(
+      await pool.query(
         "select status,response from mori_sync_idempotency where tenant_id=$1 and idempotency_key=$2",
         [ctx.tenant.id, key],
       )
@@ -182,7 +185,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
     }
     try {
       const row = await applySyncMutation(ctx, envelope);
-      await ctx.db.query(
+      await pool.query(
         `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
          values ($1,$2,$3,'completed',$4)
          on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now()`,
@@ -196,7 +199,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
           : error instanceof z.ZodError
             ? error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
             : "The queued change could not be applied.";
-      await ctx.db.query(
+      await pool.query(
         `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response)
          values ($1,$2,$3,'failed',$4)
          on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now()`,
