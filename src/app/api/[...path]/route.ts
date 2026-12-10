@@ -52,13 +52,16 @@ async function contactFor(ctx: Context, id: string): Promise<Contact> {
 async function snapshot(ctx: Context) {
   const t = ctx.tenant.id;
   // The authenticated DB role applies RLS to every collection, including calendar totals.
+  // Bounded collections: messages/spend are the fastest-growing tables, so the snapshot
+  // takes a recent window and inbox views fetch older history per conversation.
   const queries = {
     contacts:
       "select * from mori_contacts where tenant_id=$1 order by first_inquiry_at desc",
     orders:
       "select * from mori_orders where tenant_id=$1 order by created_at desc",
     ads: "select * from mori_ads where tenant_id=$1 order by name",
-    spend: "select * from mori_spend where tenant_id=$1 order by day",
+    spend:
+      "select * from mori_spend where tenant_id=$1 and day>=(now() at time zone (select timezone from mori_tenants where id=$1))::date-90 order by day",
     resources:
       "select id,name,type,status,currency,timezone from mori_resources where tenant_id=$1 order by name",
     members:
@@ -67,8 +70,9 @@ async function snapshot(ctx: Context) {
       "select * from mori_documents where tenant_id=$1 order by created_at desc",
     faqs: "select * from mori_faqs where tenant_id=$1 order by question",
     touchpoints:
-      "select * from mori_touchpoints where tenant_id=$1 order by scheduled_at",
-    messages: "select * from mori_messages where tenant_id=$1 order by sent_at",
+      "select * from mori_touchpoints where tenant_id=$1 and status in ('scheduled','sending','needs_human','blocked') order by scheduled_at",
+    messages:
+      "select * from (select m.* from mori_messages m where m.tenant_id=$1 order by m.sent_at desc limit 2000) recent order by sent_at",
     audit:
       "select id,action,details,created_at from mori_audit where tenant_id=$1 order by created_at desc limit 100",
   };

@@ -53,7 +53,12 @@ export async function transaction<T>(
     await db.query("commit");
     return result;
   } catch (error) {
-    await db.query("rollback");
+    // A broken connection fails the rollback too; never let it mask the real error.
+    try {
+      await db.query("rollback");
+    } catch {
+      /* The connection is gone; release still runs below. */
+    }
     throw error;
   } finally {
     db.release();

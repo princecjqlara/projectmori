@@ -27,6 +27,35 @@ function writeCursor(key: string, cursor: number) {
   } catch { /* Cursor persistence is optional. */ }
 }
 
+function applyDeltas(snapshot: Snapshot, changes: { entity_type: string; entity_id: string; operation: string; payload?: Record<string, unknown> | null }[]): Snapshot {
+  if (!changes.length) return snapshot;
+  const next: Snapshot = {
+    ...snapshot,
+    contacts: [...snapshot.contacts],
+    orders: [...snapshot.orders],
+    ads: [...snapshot.ads],
+    spend: [...snapshot.spend],
+    resources: [...snapshot.resources],
+  };
+  for (const change of changes) {
+    const collection = next[change.entity_type as "ads" | "spend" | "resources"];
+    if (!Array.isArray(collection)) continue;
+    const index = collection.findIndex(
+      (row) =>
+        (change.entity_type === "spend"
+          ? `${(row as { ad_id: string }).ad_id}:${(row as { day: string }).day}`
+          : row.id) === change.entity_id,
+    );
+    if (change.operation === "delete" || !change.payload) {
+      if (index >= 0) collection.splice(index, 1);
+      continue;
+    }
+    if (index >= 0) collection[index] = change.payload as never;
+    else collection.push(change.payload as never);
+  }
+  return next;
+}
+
 export async function hydrateSnapshot(options: SyncOptions): Promise<SyncResult> {
   const key = snapshotCacheKey(options.userId, options.tenantId);
   const cursor = readCursor(key);
@@ -39,13 +68,14 @@ export async function hydrateSnapshot(options: SyncOptions): Promise<SyncResult>
       more: boolean;
       reset_required: boolean;
     };
+    const cached = await readCachedSnapshot(key);
     if (!result.reset_required) {
       writeCursor(key, result.cursor);
-      if (result.changes.length === 0) {
-        const cached = await readCachedSnapshot(key);
-        if (cached) return { snapshot: cached, source: "cache" };
-      }
-      return { snapshot: await readCachedSnapshot(key), source: "cache" };
+      if (cached) return { snapshot: applyDeltas(cached, result.changes), source: "cache" };
+      // Nothing cached yet: fall through to the full bootstrap below.
+      const snapshot = (await options.request("snapshot")) as Snapshot;
+      await writeCachedSnapshot(key, snapshot);
+      return { snapshot, source: "server" };
     }
     writeCursor(key, 0);
     const snapshot = (await options.request("snapshot")) as Snapshot;
