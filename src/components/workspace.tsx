@@ -98,12 +98,12 @@ export default function Workspace() {
   }, [tenantId, session]);
   const connectivity = useSyncExternalStore(subscribeConnectivity, getConnectivity, () => "online");
   const readFacebookNotice = useCallback(() => {
-    const notice = facebookConnectionNotice(new URLSearchParams(window.location.search));
+    const clean = new URL(window.location.href);
+    const notice = facebookConnectionNotice(clean.searchParams);
     if (!notice) return;
     setPage("settings");
     setFacebookNotice(notice);
     notify(notice.message, notice.tone);
-    const clean = new URL(window.location.href);
     clean.searchParams.delete("facebook");
     clean.searchParams.delete("facebook_issues");
     window.history.replaceState({}, "", clean);

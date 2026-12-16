@@ -81,7 +81,9 @@ describe("Facebook connection setup", () => {
     const url = new URL((await response.json()).url);
     expect(url.searchParams.get("redirect_uri")).toBe(`${origin}/api/facebook/callback`);
     expect(url.searchParams.get("auth_type")).toBe("rerequest");
-    expect(url.searchParams.get("scope")).toContain("pages_messaging");
+    expect(url.searchParams.get("scope")?.split(",")).toEqual([
+      ...facebookPagePermissions, "ads_read", "ads_management", "business_management",
+    ]);
     const state = JSON.parse(decrypt(url.searchParams.get("state")!));
     expect(state).toMatchObject({ tenantId, userId });
     expect(response.headers.get("set-cookie")).toContain(`mori_oauth_nonce=${state.nonce}`);
