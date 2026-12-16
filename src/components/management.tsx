@@ -33,6 +33,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { useApp } from "./context";
+import { BusinessSettings } from "./business-profile";
 import {
   Button,
   IconButton,
@@ -981,6 +982,7 @@ export function SettingsView({ connectionNotice }: { connectionNotice?: Facebook
               </Button>
             </div>
           </section>
+          <BusinessSettings />
           <section className="panel settings-card">
             <div className="panel-heading">
               <div>

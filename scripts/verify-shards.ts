@@ -97,6 +97,15 @@ async function main() {
       return rows[0].id;
     });
     assert.equal(await workspaceShard(tenant), east);
+    const profile = { hours: "9–5", offerings: [{ name: "Print", pricing: "fixed", price_minor: 12500 }] };
+    await onShard(east, () => transaction(async db => {
+      const saved = await db.query("update mori_tenants set business_profile=$2 where id=$1 returning business_profile", [tenant, profile]);
+      assert.deepEqual(saved.rows[0].business_profile, profile);
+    }, fresh));
+    await onShard(east, () => transaction(async db => {
+      assert.equal((await db.query("select business_profile from mori_tenants where id=$1", [tenant])).rowCount, 0);
+    }, user));
+    assert.equal((await primary.pool.query("select id from mori_tenants where id=$1", [tenant])).rowCount, 0);
     await east.pool.query("update mori_private.storage set stop_bytes=1");
     await assert.rejects(east.pool.query("insert into mori_tenants(name) values ('Blocked')"), { code: "PM450" });
     await assert.rejects(onShard(east, () => transaction(async db => {

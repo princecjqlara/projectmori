@@ -30,6 +30,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { Contact, Stage, Message } from "@/lib/types";
+import { priceLabel } from "@/lib/business";
 import {
   bestContactTimes,
   cohortMetrics,
@@ -1095,8 +1096,10 @@ export function OrderForm({
   const { data, mutate, busy } = useApp();
   const [id, setId] = useState(contactId || ""),
     [amount, setAmount] = useState(""),
+    [product, setProduct] = useState(""),
     [status, setStatus] = useState("pending"),
     [notes, setNotes] = useState("");
+  const offerings = data.tenant.business_profile?.offerings ?? [];
   return (
     <Modal
       title="A conversation becomes an order"
@@ -1112,7 +1115,7 @@ export function OrderForm({
               contact_id: id,
               amount: Number(amount),
               status,
-              notes,
+              notes: [product, notes].filter(Boolean).join("\n"),
             });
             onClose();
           } catch {}
@@ -1128,6 +1131,20 @@ export function OrderForm({
             ))}
           </Select>
         </Field>
+        {offerings.length > 0 && (
+          <Field label="Product or service" hint="Confirm the final price below. The item name is saved with the order.">
+            <Select value={product} onChange={e => {
+              const item = offerings.find(entry => entry.name === e.target.value);
+              setProduct(e.target.value);
+              setAmount(item?.price_minor ? String(item.price_minor / 100) : "");
+            }}>
+              <option value="">Custom order</option>
+              {offerings.map(item => (
+                <option key={item.name} value={item.name}>{item.name} · {priceLabel(item, data.tenant.currency)}</option>
+              ))}
+            </Select>
+          </Field>
+        )}
         <div className="form-row">
           <Field label={`Order amount (${data.tenant.currency})`}>
             <input

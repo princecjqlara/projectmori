@@ -15,6 +15,7 @@ import { createWorkspace, listWorkspaces, recordIdentity, workspaceShard } from 
 import { pool, currentPool, onShard, transaction, audit } from "@/server/db";
 import { contactStore } from "@/server/contact-store";
 import { DEFAULT_FIELDS, DEFAULT_FOLLOWUPS, moneyMinor } from "@/lib/domain";
+import { businessProfileSchema } from "@/lib/business";
 import { extractKnowledge, embed, answerKnowledge } from "@/server/knowledge";
 import { sendMessage } from "@/server/facebook";
 import { planTouchpoints } from "@/server/bot";
@@ -79,8 +80,9 @@ async function snapshot(ctx: Context) {
   // A transaction owns one connection; keep its queries sequential.
   for (const [key, sql] of Object.entries(queries))
     collections[key] = (await ctx.db.query(sql, [t])).rows;
+  const profile = businessProfileSchema.safeParse(ctx.tenant.business_profile);
   return {
-    tenant: ctx.tenant,
+    tenant: { ...ctx.tenant, business_profile: profile.success ? profile.data : null },
     ...collections,
     integrations: {
       supabase: true,
@@ -281,17 +283,23 @@ export async function POST(request: Request, context: RouteContext) {
     if (path[0] === "workspaces") {
       const user = await getUser(request);
       const body = z
-        .object({ name: z.string().trim().min(2).max(100) })
+        .object({
+          name: z.string().trim().min(2).max(100),
+          business_profile: businessProfileSchema.optional(),
+        })
         .parse(await request.json());
       return createWorkspace(user.id, async (db) => {
         const id = randomUUID();
         await db.query(
-          "insert into mori_tenants (id,name,intake_fields,followup_templates) values ($1,$2,$3,$4)",
+          body.business_profile
+            ? "insert into mori_tenants (id,name,intake_fields,followup_templates,business_profile) values ($1,$2,$3,$4,$5)"
+            : "insert into mori_tenants (id,name,intake_fields,followup_templates) values ($1,$2,$3,$4)",
           [
             id,
             body.name,
             JSON.stringify(DEFAULT_FIELDS),
             JSON.stringify(DEFAULT_FOLLOWUPS),
+            ...(body.business_profile ? [JSON.stringify(body.business_profile)] : []),
           ],
         );
         await db.query(
@@ -444,7 +452,7 @@ export async function POST(request: Request, context: RouteContext) {
         const { question } = z
           .object({ question: z.string().trim().min(2).max(2000) })
           .parse(await request.json());
-        return answerKnowledge(ctx.db, ctx.tenant.id, question);
+        return answerKnowledge(ctx.db, ctx.tenant.id, question, ctx.tenant);
       });
     if (path[0] === "faqs")
       return withTenant(
@@ -617,6 +625,7 @@ export async function PATCH(request: Request, context: RouteContext) {
             .object({
               name: z.string().trim().min(2).max(100).optional(),
               timezone: z.string().max(100).optional(),
+              business_profile: businessProfileSchema.optional(),
               expense_percent: z.number().min(0).max(100).optional(),
               expense_threshold_minor: z
                 .number()
@@ -657,7 +666,7 @@ export async function PATCH(request: Request, context: RouteContext) {
             [
               ctx.tenant.id,
               ...entries.map(([k, v]) =>
-                ["intake_fields", "followup_templates"].includes(k)
+                ["intake_fields", "followup_templates", "business_profile"].includes(k)
                   ? JSON.stringify(v)
                   : v,
               ),

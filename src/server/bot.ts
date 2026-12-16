@@ -190,7 +190,7 @@ export async function botReply(
     ? "Hi! I’m the automated assistant. I’ll collect a few details so our team can help. You can ask for a human anytime.\n\n"
     : "";
   if (isQuestion && !firstMessage && !missing) {
-    const answer = await answerKnowledge(db, tenant.id, inbound);
+    const answer = await answerKnowledge(db, tenant.id, inbound, tenant);
     if (answer.answer) {
       reply += `${answer.answer}\n\n`;
       await audit(db, tenant.id, null, "bot.knowledge_answer", {

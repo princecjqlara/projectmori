@@ -12,6 +12,7 @@ export type IntakeField = {
 export type Tenant = {
   id: string;
   name: string;
+  business_profile?: import("./business").BusinessProfile | null;
   timezone: string;
   currency: string;
   expense_percent: number;

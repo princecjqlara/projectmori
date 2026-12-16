@@ -119,6 +119,14 @@ Standard automated messages are permitted only inside the supported standard mes
 
 The webhook validates HMAC signatures and stores events before acknowledgement. Message IDs are deduplicated. First acquisition attribution is preserved when a returning contact clicks another ad. Delivery failures that might have reached Meta are marked for review, without automatic replay. The audit trail records configuration and automation actions.
 
+## Business onboarding
+
+Run `npm run db:migrate` on the primary and the [named migration command](docs/workspace-sharding.md) on each secondary before rolling out this version. The new `202612170001_business_profile.sql` migration adds a nullable JSONB column to the workspace. Existing workspaces and name-only creation requests remain valid.
+
+New owners enter their business name, customer contact, service area, hours, payment methods and ordering instructions. Only the name is required. Add up to 30 distinct products or services with fixed prices, starting prices or quotes. Prices use the workspace currency and are stored in minor units. In Orders, choosing an item fills in the editable amount and saves its name with the order. Quotes require a manual amount. Later catalog edits leave recorded orders unchanged.
+
+Heads and admins can edit the profile in **Settings → Business profile & pricing**. Members can read it. Customer replies require an explicit approval at review. Editing answers in the form resets approval. Approved answers are available in knowledge search and to the enabled assistant without creating duplicate FAQ records. Approving a profile leaves chatbot and ad automation settings unchanged.
+
 ## Database and checks
 
 See [workspace sharding and storage limits](docs/workspace-sharding.md) for multi-database setup. Run `npm run db:capacity` to check all configured databases.

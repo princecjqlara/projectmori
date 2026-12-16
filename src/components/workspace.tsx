@@ -35,7 +35,8 @@ import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/f
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { AppContext } from "./context";
-import { Button, Modal, Field, IconButton, Avatar, Badge } from "./ui";
+import { Button, IconButton, Avatar, Badge } from "./ui";
+import { BusinessDialog } from "./business-profile";
 import { Overview, CalendarView, ReportsView } from "./dashboard";
 import {
   ContactsView,
@@ -556,12 +557,12 @@ export default function Workspace() {
         </div>
       )}
       {createWorkspace && (
-        <WorkspaceDialog
+        <BusinessDialog
           onClose={() => setCreateWorkspace(false)}
-          onCreate={async (name) => {
+          onSave={async (name, business_profile) => {
             const result = await request("workspaces", {
               method: "POST",
-              body: JSON.stringify({ name }),
+              body: JSON.stringify({ name, business_profile }),
             });
             setWorkspaces((current) => [...current, result]);
             setData(null); setContactId(null); setNewContact(false); setNewOrder(false);
@@ -573,55 +574,5 @@ export default function Workspace() {
         />
       )}
     </div>
-  );
-}
-function WorkspaceDialog({
-  onClose,
-  onCreate,
-}: {
-  onClose: () => void;
-  onCreate: (name: string) => Promise<void>;
-}) {
-  const [name, setName] = useState(""),
-    [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
-  return (
-    <Modal
-      title="Create your workspace"
-      description="Keep your people, Pages, and performance together."
-      onClose={onClose}
-    >
-      <form
-        className="form-stack"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          setBusy(true);
-          try {
-            await onCreate(name);
-          } catch (e) {
-            setError(
-              e instanceof Error ? e.message : "Could not create workspace.",
-            );
-          } finally {
-            setBusy(false);
-          }
-        }}
-      >
-        <Field label="Business or workspace name">
-          <input
-            required
-            minLength={2}
-            maxLength={100}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="e.g. Mori Studio"
-          />
-        </Field>
-        {error && <p className="form-error">{error}</p>}
-        <Button variant="primary" disabled={busy}>
-          {busy ? "Creating…" : "Create workspace"}
-        </Button>
-      </form>
-    </Modal>
   );
 }

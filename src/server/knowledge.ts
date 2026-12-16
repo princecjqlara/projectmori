@@ -1,4 +1,6 @@
 import type { DB } from "./db";
+import { businessAnswers, businessProfileSchema } from "@/lib/business";
+import type { Tenant } from "@/lib/types";
 import { decide, chosen, yes } from "./jev";
 
 const DEFAULT_MAX_CHUNKS = 512;
@@ -171,11 +173,17 @@ export async function answerKnowledge(
   db: DB,
   tenantId: string,
   question: string,
+  tenant?: Pick<Tenant, "id" | "business_profile" | "currency">,
 ) {
-  const { rows: faqs } = await db.query(
+  const { rows } = await db.query(
     "select id,question,answer,media_url,media_type from mori_faqs where tenant_id=$1 and active=true order by question limit 100",
     [tenantId],
   );
+  const faqs = [...rows];
+  if (tenant?.id === tenantId && tenant.business_profile?.approved) {
+    const profile = businessProfileSchema.safeParse(tenant.business_profile);
+    if (profile.success) faqs.push(...businessAnswers(profile.data, tenant.currency));
+  }
   const chunks = await retrieve(db, tenantId, question);
   const options: Record<string, string> = {
     none: "No option directly and fully answers the customer question.",
@@ -229,9 +237,9 @@ export async function answerKnowledge(
   }
   if (!decisions) {
     // Without AI confirmation, only a confident lexical FAQ match is safe to return.
-    const best = faqs.find((faq) =>
-      faq.question.toLowerCase().includes(question.toLowerCase().slice(0, 60)),
-    );
+    const normalize = (text: string) => text.trim().toLowerCase().replace(/\s+/g, " ");
+    const matches = faqs.filter((faq) => normalize(faq.question) === normalize(question));
+    const best = matches.length === 1 && normalize(question) ? matches[0] : null;
     return best
       ? {
           answer: best.answer,

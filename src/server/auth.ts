@@ -58,6 +58,12 @@ export async function withTenant<T>(
   }, user.id));
 }
 export function apiError(error: unknown) {
+  if (error instanceof Error && "code" in error && error.code === "42703" &&
+      error.message.includes("business_profile"))
+    return NextResponse.json(
+      { error: "Business profiles need a database update. Ask your administrator to apply the workspace migrations." },
+      { status: 503 },
+    );
   if (error instanceof ShardUnavailable ||
       (error && typeof error === "object" && "code" in error && ["PM450", "53100", "25006"].includes(String(error.code))))
     return NextResponse.json({ error: new ShardUnavailable().message }, { status: 503 });

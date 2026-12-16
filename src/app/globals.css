@@ -1635,6 +1635,111 @@ strong {
 .modal.wide {
   max-width: 1120px;
 }
+.modal:has(.business-form) {
+  max-width: 620px;
+  max-height: 94dvh;
+}
+.business-form {
+  grid-template-columns: minmax(0, 1fr);
+}
+.business-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.business-steps li {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  color: #66756e;
+  font-size: 13px;
+  padding-bottom: 9px;
+  border-bottom: 3px solid var(--line);
+}
+.business-steps .reached {
+  color: var(--green-dark);
+  border-color: var(--green);
+  font-weight: 600;
+}
+.business-intro h3 {
+  font-size: 18px;
+  overflow-wrap: anywhere;
+}
+.business-intro p, .business-approval small {
+  color: #586b61;
+  display: block;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.business-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.business-fields .field:has(textarea) {
+  grid-column: 1 / -1;
+}
+.business-form input::placeholder, .business-form textarea::placeholder {
+  color: #708078;
+}
+.business-item {
+  min-width: 0;
+  margin: 0;
+  padding: 12px 16px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  display: grid;
+  gap: 12px;
+}
+.business-item legend {
+  color: var(--green);
+  font-weight: 600;
+  padding: 0 6px;
+  font-size: 14px;
+}
+.business-item-title {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.business-form .business-add {
+  justify-content: center;
+  padding: 16px;
+  border: 1px dashed #94b4a0;
+  background: var(--bg);
+}
+.business-preview {
+  margin: 0 0 12px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.business-preview div {
+  border-top: 1px solid var(--line);
+  padding: 12px 0;
+}
+.business-preview dt { font-weight: 600; }
+.business-preview dd { margin: 4px 0 0; white-space: pre-line; }
+.business-approval {
+  display: flex;
+  align-items: start;
+  gap: 10px;
+  background: var(--mint);
+  padding: 16px;
+  border-radius: 10px;
+  font-size: 15px;
+  color: var(--green-dark);
+}
+.business-approval input { accent-color: var(--green); margin-top: 4px; }
+@media (max-width: 540px) {
+  .business-fields, .business-item .form-row { grid-template-columns: minmax(0, 1fr); }
+  .business-steps li { font-size: 12px; }
+  .business-form .form-actions { flex-wrap: wrap; }
+}
 .modal-heading {
   display: flex;
   justify-content: space-between;
