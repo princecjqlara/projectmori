@@ -21,16 +21,13 @@ export function jevConfiguration() {
   const apiKey = openrouter
     ? process.env.OPENROUTER_API_KEY
     : process.env.JEV_API_KEY;
-  const url =
-    process.env.JEV_API_URL ||
-    (openrouter
-      ? "https://openrouter.ai/api/alpha/decisions"
-      : "https://api.typesafe.ai/v1/systemone");
-  if (
-    new URL(url).hostname !==
-      (openrouter ? "openrouter.ai" : "api.typesafe.ai") ||
-    new URL(url).protocol !== "https:"
-  )
+  const url = openrouter
+    ? "https://openrouter.ai/api/v1/decisions"
+    : "https://api.typesafe.ai/v1/systemone";
+  const configured = process.env.JEV_API_URL;
+  // Older environments pin the alpha endpoint. The v1 wire format is identical.
+  if (configured && configured !== url &&
+      !(openrouter && configured === "https://openrouter.ai/api/alpha/decisions"))
     throw new Error("Jev endpoint does not match the configured provider.");
   return {
     provider,
@@ -50,6 +47,7 @@ export async function decide(
   if (!config.apiKey) return null;
   const response = await fetch(config.url, {
     method: "POST",
+    redirect: "error",
     headers: {
       Authorization: `Bearer ${config.apiKey}`,
       "Content-Type": "application/json",
@@ -78,6 +76,7 @@ export async function decide(
     if (answer.type === "choice" && question.type === "choice") {
       if (
         !Object.hasOwn(question.criteria, answer.choice) ||
+        Object.keys(answer.probabilities).length !== Object.keys(question.criteria).length ||
         Object.keys(question.criteria).some(
           (option) => !Object.hasOwn(answer.probabilities, option),
         ) ||

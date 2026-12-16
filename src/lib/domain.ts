@@ -84,42 +84,75 @@ export type CohortMetrics = {
     later: number;
   };
 };
-export function cohortMetrics(
-  day: string,
+type ReportTenant = Pick<Tenant, "timezone" | "expense_percent" | "expense_threshold_minor">;
+
+// Group once per workspace snapshot. Orders follow their contact's original
+// inquiry day, including orders paid in a later month.
+export function indexCohorts(
   contacts: Contact[],
   orders: Order[],
   spend: AdSpend[],
-  tenant: Pick<
-    Tenant,
-    "timezone" | "expense_percent" | "expense_threshold_minor"
-  >,
-  adId?: string,
-): CohortMetrics {
-  const cohort = contacts.filter(
-    (c) =>
-      dayKey(c.first_inquiry_at, tenant.timezone) === day &&
-      (!adId || c.source_ad_id === adId),
-  );
-  const ids = new Set(cohort.map((c) => c.id));
-  const paid = orders.filter(
-    (o) => ids.has(o.contact_id) && o.status === "paid",
-  );
+  tenant: ReportTenant,
+) {
+  type Group = { contacts: Contact[]; paid: Order[]; spend: number };
+  const groups = new Map<string, Group>();
+  function group(day: string, adId?: string) {
+    const key = day + "/" + (adId ?? "");
+    let entry = groups.get(key);
+    if (!entry) {
+      entry = { contacts: [], paid: [], spend: 0 };
+      groups.set(key, entry);
+    }
+    return entry;
+  }
+  const formatter = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: tenant.timezone, year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  const byContact = new Map<string, Group[]>();
+  for (const contact of contacts) {
+    const day = formatter.format(new Date(contact.first_inquiry_at));
+    const targets = [group(day)];
+    if (contact.source_ad_id) targets.push(group(day, contact.source_ad_id));
+    for (const target of targets) target.contacts.push(contact);
+    byContact.set(contact.id, targets);
+  }
+  for (const order of orders) {
+    if (order.status !== "paid") continue;
+    for (const target of byContact.get(order.contact_id) ?? []) target.paid.push(order);
+  }
+  for (const row of spend) {
+    group(row.day).spend += row.spend_minor;
+    if (row.ad_id) group(row.day, row.ad_id).spend += row.spend_minor;
+  }
+  return {
+    contacts: (day: string, adId?: string) => group(day, adId).contacts,
+    metrics(day: string, adId?: string) {
+      const entry = group(day, adId);
+      return summarizeCohort(day, entry.contacts, entry.paid, entry.spend, tenant);
+    },
+  };
+}
+
+export function cohortMetrics(day: string, contacts: Contact[], orders: Order[],
+  spend: AdSpend[], tenant: ReportTenant, adId?: string) {
+  return indexCohorts(contacts, orders, spend, tenant).metrics(day, adId);
+}
+
+function summarizeCohort(day: string, cohort: Contact[], paid: Order[],
+  adSpend: number, tenant: ReportTenant): CohortMetrics {
   const revenue = paid.reduce((sum, o) => sum + o.amount_minor, 0);
   const expenses = paid.reduce((sum, o) => sum + expenseForOrder(o, tenant), 0);
-  const adSpend = spend
-    .filter((s) => s.day === day && (!adId || s.ad_id === adId))
-    .reduce((sum, s) => sum + s.spend_minor, 0);
-  const buyers = new Set(paid.map((o) => o.contact_id));
+  const buyers = new Map<string, number>();
+  for (const order of paid) {
+    const time = Date.parse(order.paid_at || order.created_at);
+    buyers.set(order.contact_id, Math.min(time, buyers.get(order.contact_id) ?? Infinity));
+  }
   const hours = cohort
     .filter((c) => buyers.has(c.id))
     .map((c) => {
-      const first = paid
-        .filter((o) => o.contact_id === c.id)
-        .map((o) => o.paid_at || o.created_at)
-        .sort()[0];
       return Math.max(
         0,
-        (Date.parse(first) - Date.parse(c.first_inquiry_at)) / 3_600_000,
+        (buyers.get(c.id)! - Date.parse(c.first_inquiry_at)) / 3_600_000,
       );
     });
   return {
@@ -288,6 +321,7 @@ export function evaluateAd(
   orders: Order[],
   tenant: Tenant,
   today: string,
+  index?: ReturnType<typeof indexCohorts>,
 ) {
   const allPaid = orders.filter((o) => o.status === "paid");
   const aov = ratio(
@@ -323,9 +357,8 @@ export function evaluateAd(
     };
   const total = observations.reduce((sum, s) => sum + s.spend_minor, 0);
   const averageSpend = total / 3;
-  const cohorts = days.map((d) =>
-    cohortMetrics(d, contacts, orders, spend, tenant, ad.id),
-  );
+  const report = index ?? indexCohorts(contacts, orders, spend, tenant);
+  const cohorts = days.map((d) => report.metrics(d, ad.id));
   const revenue = cohorts.reduce((sum, c) => sum + c.revenue, 0);
   const buyerCount = cohorts.reduce((sum, c) => sum + c.customers, 0);
   const roas = ratio(revenue, total);

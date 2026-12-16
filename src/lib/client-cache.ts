@@ -5,6 +5,10 @@ const STORE_NAME = "snapshots";
 const VERSION = 1;
 
 type CachedSnapshot = { key: string; snapshot: Snapshot; savedAt: number };
+const maxOfflineAge = 24 * 60 * 60 * 1000;
+function fresh(value: CachedSnapshot | undefined) {
+  return value && Date.now() - value.savedAt < maxOfflineAge ? value.snapshot : null;
+}
 
 function storageKey(key: string) {
   return `mori:snapshot:${key}`;
@@ -30,22 +34,34 @@ export async function readCachedSnapshot(key: string): Promise<Snapshot | null> 
       request.onerror = () => reject(request.error);
     });
     db.close();
-    if (value) return value.snapshot;
+    if (value) return fresh(value);
   } catch { /* Fall through to localStorage for private browsing and older browsers. */ }
   try {
     const value = window.localStorage.getItem(storageKey(key));
-    return value ? (JSON.parse(value) as CachedSnapshot).snapshot : null;
+    return value ? fresh(JSON.parse(value)) : null;
   } catch { return null; }
 }
 
-// Serialize identical consecutive writes: the refresh loop re-fetches often but
-// the snapshot rarely changes, and serializing a large snapshot is not free.
+export async function clearCachedSnapshot(key: string) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(storageKey(key));
+    window.localStorage.removeItem(storageKey(key) + ":hash");
+  } catch { /* Browser storage is optional. */ }
+  try {
+    const db = await openDatabase();
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    tx.objectStore(STORE_NAME).delete(key);
+    db.close();
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } catch { /* IndexedDB can be unavailable in private browsing. */ }
+}
+
 export async function writeCachedSnapshot(key: string, snapshot: Snapshot): Promise<void> {
   if (typeof window === "undefined") return;
-  const serialized = JSON.stringify(snapshot);
-  let last = "";
-  try { last = window.localStorage.getItem(storageKey(key) + ":hash") || ""; } catch { /* Hash tracking is optional. */ }
-  if (last && last === serialized.slice(0, 4096) + serialized.length) return;
   const value: CachedSnapshot = { key, snapshot, savedAt: Date.now() };
   try {
     const db = await openDatabase();
@@ -55,10 +71,10 @@ export async function writeCachedSnapshot(key: string, snapshot: Snapshot): Prom
       request.onerror = () => reject(request.error);
     });
     db.close();
+    return;
   } catch { /* Use localStorage when IndexedDB is unavailable. */ }
   try {
     window.localStorage.setItem(storageKey(key), JSON.stringify(value));
-    window.localStorage.setItem(storageKey(key) + ":hash", serialized.slice(0, 4096) + serialized.length);
   } catch { /* Cache is optional. */ }
 }
 

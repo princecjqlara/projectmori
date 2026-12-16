@@ -1,10 +1,6 @@
-import { api } from "@/server/auth";
-import { runWorkerJob } from "@/server/worker";
+import { dispatchJob } from "@/server/scheduler";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 
-export async function POST(request: Request) {
-  const job = new URL(request.url).searchParams.get("job") || "webhooks";
-  if (!["recover", "webhooks", "touchpoints", "sync"].includes(job)) return new Response("Invalid job", { status: 400 });
-  return api(() => runWorkerJob(job as "recover" | "webhooks" | "touchpoints" | "sync"));
-}
+export const POST = dispatchJob;

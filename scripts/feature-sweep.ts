@@ -1,21 +1,6 @@
 // Full feature sweep against the live dev server: every UI-backed endpoint.
-import { readFileSync } from "node:fs";
-import { createClient } from "@supabase/supabase-js";
+import { cleanupQa, qaAuth, qaUser } from "./qa-support";
 async function main() {
-  const env = Object.fromEntries(
-    readFileSync(".env.local", "utf8")
-      .split(/\r?\n/)
-      .filter((l) => l && !l.startsWith("#") && l.includes("="))
-      .map((l) => {
-        const i = l.indexOf("=");
-        return [l.slice(0, i).trim(), l.slice(i + 1).trim()];
-      }),
-  );
-  const admin = createClient(env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_SECRET_KEY, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
-  const email = `mori-sweep-${Date.now()}@example.invalid`;
-  const password = `Mori!${Date.now()}a`;
   let tenantId: string | undefined;
   let userId: string | undefined;
   const results: string[] = [];
@@ -23,15 +8,9 @@ async function main() {
     results.push(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
   };
   try {
-    const { data: created, error } = await admin.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: { full_name: "Mori Sweep" },
-    });
-    if (error) throw error;
-    userId = created.user!.id;
-    const { data: signed, error: sErr } = await admin.auth.signInWithPassword({ email, password });
+    const account = await qaUser("Mori Sweep");
+    userId = account.id;
+    const { data: signed, error: sErr } = await qaAuth().auth.signInWithPassword(account);
     if (sErr) throw sErr;
     const token = signed.session!.access_token;
     const call = async (path: string, method = "GET", body?: unknown) => {
@@ -84,7 +63,7 @@ async function main() {
     check("refund reverts to qualified", refund.status === 200 && snap.json.contacts.find((c: { id: string; stage: string }) => c.id === cid)?.stage === "qualified");
 
     const msg = await call("messages", "POST", { contact_id: cid, text: "hello from sweep", human_support: true });
-    check("message send graceful without Facebook", [200, 400, 409, 422, 500, 502, 503].includes(msg.status), `status=${msg.status}`);
+    check("message send blocked without Facebook", [400, 409, 422].includes(msg.status), `status=${msg.status}`);
 
     const faq = await call("faqs", "POST", { question: "Shipping time?", answer: "Two days." });
     check("create faq", faq.status === 200 && !!faq.json.id);
@@ -123,37 +102,7 @@ async function main() {
     console.log("SWEEP ERROR:", e instanceof Error ? e.message : e);
     process.exitCode = 1;
   } finally {
-    if (tenantId && userId) {
-      // Cleanup via direct connection; the pool import resolves to ::1 on this host.
-      const { readFileSync: rf } = await import("node:fs");
-      const { Client } = await import("pg");
-      const du = new URL(env.DIRECT_DATABASE_URL);
-      const c = new Client({
-        host: du.hostname,
-        port: 5432,
-        user: decodeURIComponent(du.username),
-        password: decodeURIComponent(du.password),
-        database: du.pathname.slice(1) || "postgres",
-        ssl: { rejectUnauthorized: true, ca: [rf("config/supabase-ca.crt", "utf8")] },
-        connectionTimeoutMillis: 10000,
-      });
-      await c.connect();
-      for (const sql of [
-        "delete from mori_sync_idempotency where tenant_id=$1",
-        "delete from mori_sync_changes where tenant_id=$1",
-        "delete from mori_audit where tenant_id=$1",
-        "delete from mori_touchpoints where tenant_id=$1",
-        "delete from mori_messages where tenant_id=$1",
-        "delete from mori_orders where tenant_id=$1",
-        "delete from mori_contacts where tenant_id=$1",
-        "delete from mori_memberships where tenant_id=$1",
-        "delete from mori_tenants where id=$1",
-      ])
-        await c.query(sql, [tenantId]);
-      await admin.auth.admin.deleteUser(userId);
-      await c.end();
-      console.log("cleanup done");
-    }
+    if (userId) await cleanupQa(tenantId ? [tenantId] : [], [userId]);
   }
 }
 main();

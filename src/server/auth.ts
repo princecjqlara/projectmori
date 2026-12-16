@@ -55,7 +55,7 @@ export async function withTenant<T>(
       userId: user.id,
       role: rows[0].role,
     });
-  }, user.id));
+  }, user.id, request.method === "GET"));
 }
 export function apiError(error: unknown) {
   if (error instanceof Error && "code" in error && error.code === "42703" &&

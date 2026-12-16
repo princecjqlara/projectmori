@@ -15,7 +15,7 @@ function createPool(connectionString: string | undefined) {
     connectionString,
     max: 8,
     connectionTimeoutMillis: 12000,
-    idleTimeoutMillis: 30000,
+    idleTimeoutMillis: process.env.VERCEL ? 5000 : 30000,
     ssl: {
       rejectUnauthorized: true,
       ca: [
@@ -66,11 +66,12 @@ export type DB = Pick<PoolClient, "query">;
 export async function transaction<T>(
   fn: (db: PoolClient) => Promise<T>,
   userId?: string,
+  consistentRead = false,
 ): Promise<T> {
   const db = await currentPool().connect();
   let discard = false;
   try {
-    await db.query("begin");
+    await db.query(consistentRead ? "begin isolation level repeatable read read only" : "begin");
     if (userId) {
       await db.query("set local role authenticated");
       await db.query("select set_config('request.jwt.claims',$1,true)", [

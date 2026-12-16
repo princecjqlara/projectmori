@@ -167,8 +167,29 @@ test("invitation session can set a password and view the workspace on mobile", a
   await expect(page.locator("main h1")).toBeVisible();
 });
 test("protected endpoints reject anonymous calls and forged webhooks", async ({ request }) => {
-  expect((await request.get("/api/snapshot")).status()).toBe(401);
-  // /api/cron is unauthenticated by design; it must behave (bounded job, no crash).
-  expect((await request.post("/api/cron")).status()).not.toBe(500);
+  const id = "00112233-4455-4677-8899-aabbccddeeff";
+  const routes = {
+    GET: ["workspaces", "snapshot", "sync/bootstrap", "sync/changes"],
+    POST: [
+      "workspaces", "contacts", `contacts/${id}/autofill`, "orders", "messages", "media", "uploads",
+      "knowledge", "knowledge/search", "faqs", "members", "touchpoints/plan", "sync/mutations",
+      "facebook/connect", "facebook/sync",
+    ],
+    PATCH: ["settings", `members/${id}`, `contacts/${id}`, `orders/${id}`, `touchpoints/${id}`, "ads/test"],
+    DELETE: [`faqs/${id}`, `knowledge/${id}`],
+  };
+  for (const [method, paths] of Object.entries(routes)) {
+    for (const path of paths) {
+      const response = await request.fetch("/api/" + path, { method });
+      expect(response.status(), method + " " + path).toBe(401);
+    }
+  }
+  expect((await request.post("/api/contacts/unknown")).status()).toBe(404);
+  expect((await request.get("/api/snapshot/extra")).status()).toBe(404);
+  expect((await request.get("/api/cron?job=invalid")).status()).toBe(401);
+  expect((await request.post("/api/cron?job=invalid")).status()).toBe(401);
+  expect((await request.post("/api/worker?job=invalid")).status()).toBe(401);
+  expect((await request.head("/api/cron")).status()).toBe(405);
+  expect((await request.get("/api/worker")).status()).toBe(405);
   expect((await request.post("/api/webhooks/facebook", { data: { object: "page", entry: [] }, headers: { "x-hub-signature-256": "sha256=forged" } })).status()).toBe(401);
 });

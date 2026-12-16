@@ -23,9 +23,12 @@ export function SignIn() {
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
   useEffect(() => {
     let active = true;
-    supabase().auth.getSession().then(({ data }) => { if (active && data.session) router.replace("/"); });
     const params = new URLSearchParams(window.location.search);
-    if (params.has("error")) setError("The sign-in link could not be completed. Please try again.");
+    supabase().auth.getSession().then(({ data }) => {
+      if (!active) return;
+      if (data.session) router.replace("/");
+      else if (params.has("error")) setError("The sign-in link could not be completed. Please try again.");
+    });
     return () => { active = false; };
   }, [router]);
   function changeMode(next: typeof mode) { setMode(next); setError(""); setNotice(""); setPassword(""); }

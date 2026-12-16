@@ -24,7 +24,7 @@ describe("Jev decision contract", () => {
       ready: { type: "noul", instructions: "Is this a test?" },
     });
     expect(fetcher.mock.calls[0][0]).toBe(
-      "https://openrouter.ai/api/alpha/decisions",
+      "https://openrouter.ai/api/v1/decisions",
     );
     expect(fetcher.mock.calls[0][1].headers.Authorization).toBe(
       "Bearer test-router-key",

@@ -4,6 +4,7 @@ import {
   aggregateMetrics,
   bestContactTimes,
   cohortMetrics,
+  indexCohorts,
   evaluateAd,
   formPatterns,
   messagePermission,
@@ -77,6 +78,22 @@ const spend = (day: string, amount = 10000): AdSpend => ({
   clicks: 5,
 });
 describe("Inquiry cohorts and money", () => {
+  it("indexes ads separately across local midnight and uses the earliest paid order", () => {
+    const day = "2026-11-02";
+    const index = indexCohorts([
+      contact("a", "2026-11-01T16:00:00Z"),
+      { ...contact("b", "2026-11-01T16:01:00Z"), source_ad_id: null },
+      contact("c", "2026-11-01T15:59:59Z"),
+    ], [
+      order("1", "a", 500, "2026-11-01T19:00:00Z"),
+      order("2", "a", 300, "2026-11-01T17:00:00Z"),
+      order("3", "b", 100, "2026-11-01T20:00:00Z"),
+    ], [spend(day, 50), { ...spend(day, 70), ad_id: "other" }], tenant);
+    expect(index.metrics(day)).toMatchObject({ inquiries: 2, customers: 2, revenue: 900, spend: 120 });
+    expect(index.metrics(day, "ad")).toMatchObject({ inquiries: 1, revenue: 800, spend: 50, avgHoursToConversion: 1 });
+    expect(index.metrics(day, "other")).toMatchObject({ inquiries: 0, spend: 70 });
+    expect(index.contacts("2026-11-01", "ad").map(c => c.id)).toEqual(["c"]);
+  });
   it("attributes delayed and repeat orders to first inquiry, counts CPA customers once, and excludes refunds", () => {
     const contacts = [
       contact("a", "2026-11-01T16:30:00Z"),

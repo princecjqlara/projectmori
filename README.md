@@ -24,19 +24,15 @@ Run the background worker in a second terminal:
 npm run worker
 ```
 
-The worker checks messages and touchpoints every 30 seconds and syncs ads hourly. Closing the worker stops background processing. Production requires an always-running Node worker, or a scheduler calling `/api/cron` (no secret required; each call runs one bounded job). Use one-minute intervals; the database lock prevents concurrent ticks. The worker requires a **session-mode connection on port 5432**, as configured in `DATABASE_URL`.
+Use an always-running Node worker or HTTP scheduling. The worker uses session-level locks and requires a session-mode database connection. The local worker polls every 30 seconds.
 
-### Production scheduling with cron-job.org (Vercel Hobby)
+### Production scheduling and upload storage
 
-Vercel Hobby cron runs once per day; use [cron-job.org](https://cron-job.org) for minute-level scheduling. Create three jobs, each POSTing to the production URL (no auth header needed):
+Set a random server-only `CRON_SECRET` of at least 16 characters in production and the installer environment. Deploy the protected routes first. Vercel runs daily recovery via `/api/cron?job=recover`. The cron route accepts GET and POST, and `/api/worker` accepts POST. Both require an Authorization bearer token for manual runs. Accepted jobs are `webhooks` (default), `touchpoints`, `sync`, `due` and `recover`. Keep the separate Messenger verify token in `FACEBOOK_WEBHOOK_VERIFY_TOKEN`.
 
-| URL | Every | Purpose |
-|---|---|---|
-| `/api/cron?job=webhooks` | 1 minute | Process inbound Messenger events and reply |
-| `/api/cron?job=touchpoints` | 1 minute | Deliver due follow-up messages |
-| `/api/cron?job=sync` | 5 minutes | Facebook ad sync and automation (bounded per call) |
+For the hosted Supabase deployment at `https://moriworkspace.vercel.app`, run `npm run db:schedule` on the migrated primary. Repeat with `npm run db:schedule -- <shard-id>` for each additional Supabase shard and after rotating the secret. The installer requires pg_cron, pg_net, Vault and pgcrypto. It stores a per-shard signing key in Vault. Every minute the database checks for pending events, eligible touchpoints and connected ad accounts due for hourly sync. Only due work triggers a POST with a signed, single-use ticket valid for 90 seconds. Shard locks prevent overlapping runs. Check `cron.job_run_details` and HTTP status codes in `net._http_response` separately. To stop dispatch on a shard, run `select cron.unschedule('mori-dispatch-due')` there.
 
-`/api/worker?job=...` accepts the same jobs (POST, no secret). The Messenger webhook verify token is `FACEBOOK_WEBHOOK_VERIFY_TOKEN`.
+Create a private Supabase Storage bucket named `mori-private-uploads` with a 20 MiB per-file limit on the primary project. No public policies are required. Files over 4 MiB use a signed, workspace- and user-scoped upload. The server removes staged objects after retrieval. Daily HTTP recovery removes up to 100 abandoned uploads older than 24 hours. Use `npm run test:transfers` for localhost or append `-- --production` for the live domain. This creates and cleans up a temporary account and workspace.
 
 ## Connection status
 
@@ -131,8 +127,15 @@ Heads and admins can edit the profile in **Settings → Business profile & prici
 
 See [workspace sharding and storage limits](docs/workspace-sharding.md) for multi-database setup. Run `npm run db:capacity` to check all configured databases.
 
+See [audit findings](docs/audit.md) for results and integration limits, and [contact sharding](docs/contact-sharding.md) for the dry run and rollout plan.
+
+Run `npm run doctor:ai` for read-only key, credit and Decisions catalog checks. With a confirmed empty account, run `npm run test:integration:no-credits` against the local server to exercise the actual HTTP 402 response. This command sends synthetic inference requests and can incur charges if credits become available. The successful live extraction tests below require available credits.
+
+With the server at `http://127.0.0.1:3000`, use `npm run test:features`, `npm run test:sync` and `npm run test:tenancy:local`. The local tenancy test processes only the event it creates. These tests create and remove temporary data in the configured Supabase project.
+
 ```powershell
-npm run db:migrate
+npm run lint
+npm run db:plan-shards
 npm test
 npm run test:database
 npm run test:tenancy:webhook

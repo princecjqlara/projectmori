@@ -101,7 +101,7 @@ async function main() {
     const answer = await call("knowledge/search", "POST", {
       question: "How long does delivery take?",
     });
-    assert.ok("answer" in answer);
+    assert.equal(answer.answer, "Delivery takes two business days.");
     const rows = await pool.query(
       "select content from mori_chunks where tenant_id=$1",
       [tenantId],
@@ -199,35 +199,45 @@ async function main() {
       "insert into mori_messages (id,tenant_id,contact_id,direction,sender,text) values ($1,$2,$3,'inbound','contact',$4)",
       [sourceId, tenantId, imported.id, autofillText],
     );
-    const filled = await call(`contacts/${imported.id}/autofill`, "POST", {});
-    assert.equal(filled.contact.name, "Andrea Reyes");
-    assert.equal(filled.contact.email, "andrea@example.com");
-    assert.equal(filled.contact.phone, "09171234567");
-    assert.equal(filled.contact.form_answers.location, "Quezon City");
-    assert.equal(
-      filled.contact.autofill_evidence.name.source_message_id,
-      sourceId,
-    );
-    assert.equal(
-      Object.keys(
-        (await call(`contacts/${imported.id}/autofill`, "POST", {})).updated,
-      ).length,
-      0,
-    );
-    await ingestFacebookEvent(pageId, {
-      sender: { id: "qa-auto-fill" },
-      timestamp: Date.now() - 1000,
-      message: { mid: `qa-${randomUUID()}`, text: autofillText },
-    });
-    const automatic = (
-      await pool.query(
-        "select name,email,form_answers from mori_contacts where tenant_id=$1 and external_id=$2",
-        [tenantId, "qa-auto-fill"],
-      )
-    ).rows[0];
-    assert.equal(automatic.name, "Andrea Reyes");
-    assert.equal(automatic.email, "andrea@example.com");
-    assert.equal(automatic.form_answers.location, "Quezon City");
+    if (process.argv.includes("--no-credits")) {
+      await assert.rejects(call(`contacts/${imported.id}/autofill`, "POST", {}), /503: AI credits exhausted/);
+      const unchanged = (await pool.query(
+        "select name,email,phone,form_answers,autofill_evidence from mori_contacts where tenant_id=$1 and id=$2",
+        [tenantId, imported.id],
+      )).rows[0];
+      for (const key of Object.keys(unchanged)) assert.deepEqual(unchanged[key], imported[key]);
+      console.log("PASS: live credit refusal and preserved contact data.");
+    } else {
+      const filled = await call(`contacts/${imported.id}/autofill`, "POST", {});
+      assert.equal(filled.contact.name, "Andrea Reyes");
+      assert.equal(filled.contact.email, "andrea@example.com");
+      assert.equal(filled.contact.phone, "09171234567");
+      assert.equal(filled.contact.form_answers.location, "Quezon City");
+      assert.equal(
+        filled.contact.autofill_evidence.name.source_message_id,
+        sourceId,
+      );
+      assert.equal(
+        Object.keys(
+          (await call(`contacts/${imported.id}/autofill`, "POST", {})).updated,
+        ).length,
+        0,
+      );
+      await ingestFacebookEvent(pageId, {
+        sender: { id: "qa-auto-fill" },
+        timestamp: Date.now() - 1000,
+        message: { mid: `qa-${randomUUID()}`, text: autofillText },
+      });
+      const automatic = (
+        await pool.query(
+          "select name,email,form_answers from mori_contacts where tenant_id=$1 and external_id=$2",
+          [tenantId, "qa-auto-fill"],
+        )
+      ).rows[0];
+      assert.equal(automatic.name, "Andrea Reyes");
+      assert.equal(automatic.email, "andrea@example.com");
+      assert.equal(automatic.form_answers.location, "Quezon City");
+    }
     await call("settings", "PATCH", { autofill_enabled: false });
     await ingestFacebookEvent(pageId, {
       sender: { id: "qa-disabled-fill" },
@@ -258,7 +268,7 @@ async function main() {
     snapshot = await call("snapshot");
     assert.equal(snapshot.tenant.expense_percent, 20);
     console.log(
-      "PASS: real authentication, orders/refunds, knowledge indexing, FAQ/retrieval, Cloudinary upload, referral attribution, webhook deduplication, automatic/manual Jev autofill with source evidence, autofill opt-out, seven touchpoints, and saved settings.",
+      "PASS: real authentication, orders/refunds, knowledge indexing, FAQ/retrieval, Cloudinary upload, referral attribution, webhook deduplication, autofill opt-out, seven touchpoints, and saved settings.",
     );
   } catch (e) {
     console.error(
@@ -323,7 +333,8 @@ async function main() {
       }
     }
     if (userId) {
-      const result = await client.auth.admin.deleteUser(userId);
+      const { qaAuth } = await import("./qa-support");
+      const result = await qaAuth().auth.admin.deleteUser(userId);
       if (result.error) {
         console.error("Test user cleanup failed.");
         process.exitCode = 1;

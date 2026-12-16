@@ -1,21 +1,6 @@
-import { runWorkerJob } from "@/server/worker";
-import { api } from "@/server/auth";
+import { dispatchJob } from "@/server/scheduler";
 export const runtime = "nodejs";
-// Vercel cron fires GET; schedulers may use POST. Both run one bounded job.
-// No secret: each call runs one bounded job and the database lock prevents
-// concurrent ticks.
-async function dispatch(request: Request) {
-  const job = new URL(request.url).searchParams.get("job") as
-    | "recover"
-    | "webhooks"
-    | "touchpoints"
-    | "sync"
-    | null;
-  return api(() => runWorkerJob(job ?? "webhooks"));
-}
-export async function GET(request: Request) {
-  return dispatch(request);
-}
-export async function POST(request: Request) {
-  return dispatch(request);
-}
+export const maxDuration = 300;
+export const GET = dispatchJob;
+export const POST = dispatchJob;
+export const HEAD = () => new Response(null, { status: 405 });

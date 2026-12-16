@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useLayoutEffect, useSyncExternalStore } from "react";
 import type { Session } from "@supabase/supabase-js";
 import {
   LayoutDashboard,
@@ -29,11 +29,13 @@ import {
   Building2,
 } from "lucide-react";
 import type { Snapshot } from "@/lib/types";
-import { getConnectivity, subscribeConnectivity, type ConnectivityStatus } from "@/lib/connectivity";
+import { getConnectivity, subscribeConnectivity } from "@/lib/connectivity";
 import { hydrateSnapshot } from "@/lib/sync-engine";
 import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { directUploadThreshold, uploadBucket, uploadLimits } from "@/lib/uploads";
 import { AppContext } from "./context";
 import { Button, IconButton, Avatar, Badge } from "./ui";
 import { BusinessDialog } from "./business-profile";
@@ -74,7 +76,6 @@ export default function Workspace() {
   const [page, setPage] = useState("overview"),
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
-    [connectivity, setConnectivity] = useState<ConnectivityStatus>("online"),
     [error, setError] = useState(""),
     [sidebar, setSidebar] = useState(false);
   const [createWorkspace, setCreateWorkspace] = useState(false),
@@ -92,12 +93,11 @@ export default function Workspace() {
     setToast({ message, tone });
   }, []);
   const activeWorkspace = useRef({ tenantId, userId: session?.user.id });
-  activeWorkspace.current = { tenantId, userId: session?.user.id };
-  useEffect(() => {
-    setConnectivity(getConnectivity());
-    return subscribeConnectivity(setConnectivity);
-  }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeWorkspace.current = { tenantId, userId: session?.user.id };
+  }, [tenantId, session]);
+  const connectivity = useSyncExternalStore(subscribeConnectivity, getConnectivity, () => "online");
+  const readFacebookNotice = useCallback(() => {
     const notice = facebookConnectionNotice(new URLSearchParams(window.location.search));
     if (!notice) return;
     setPage("settings");
@@ -123,6 +123,7 @@ export default function Workspace() {
         setData(null); setTenantId(""); setContactId(null);
         setNewContact(false); setNewOrder(false); setSearch("");
       }
+      if (next) readFacebookNotice();
       setSession(next);
       setAuthReady(true);
       if (!next) {
@@ -133,9 +134,12 @@ export default function Workspace() {
     client.auth.getSession().then(({ data, error }) => applySession(error ? null : data.session));
     const { data: listener } = client.auth.onAuthStateChange((_event, next) => applySession(next));
     return () => { active = false; listener.subscription.unsubscribe(); };
-  }, [router]);
+  }, [router, readFacebookNotice]);
+  const lastSnapshot = useRef<{ key: string; tag: string; value: Snapshot } | null>(null);
   const request = useCallback(
     async (path: string, options: RequestInit = {}) => {
+      const key = session?.user.id + ":" + tenantId;
+      const previous = path === "snapshot" && lastSnapshot.current?.key === key ? lastSnapshot.current : null;
       const result = await fetch(`/api/${path}`, {
         ...options,
         headers: {
@@ -144,16 +148,23 @@ export default function Workspace() {
             : { "Content-Type": "application/json" }),
           Authorization: `Bearer ${session?.access_token || ""}`,
           "x-tenant-id": tenantId,
+          ...(previous ? { "If-None-Match": previous.tag } : {}),
           ...options.headers,
         },
       });
-      const json = await result.json();
+      if (result.status === 304 && previous) return previous.value;
+      if (!result.ok && path === "snapshot") lastSnapshot.current = null;
+      if (result.status === 413) throw new Error("Upload too large. Please try a smaller file.");
+      const json = await result.json().catch(() => {
+        throw Object.assign(new Error("Server response was incomplete. Please retry."), { status: result.status });
+      });
       if (result.status === 401) {
-        setData(null); setTenantId("");
         await supabase().auth.signOut({ scope: "local" });
         router.replace("/sign-in");
       }
-      if (!result.ok) throw new Error(json.error || "The request failed.");
+      if (!result.ok) throw Object.assign(new Error(json.error || "The request failed."), { status: result.status });
+      const tag = result.headers.get("etag");
+      if (path === "snapshot" && tag) lastSnapshot.current = { key, tag, value: json };
       return json;
     },
     [session, tenantId, router],
@@ -161,7 +172,6 @@ export default function Workspace() {
   useEffect(() => {
     if (!session) return;
     let active = true;
-    setLoading(true);
     request("workspaces")
       .then((list) => {
         if (!active) return;
@@ -182,13 +192,13 @@ export default function Workspace() {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [session, request]);
-  const refresh = useCallback(async (options: { background?: boolean } = {}) => {
+  const refreshSequence = useRef(0);
+  const refreshSnapshot = useCallback(async () => {
     if (!session || !tenantId) return;
-    // Background refreshes (timer, visibility) must not flash the loading state.
-    if (!options.background) setLoading(true);
-    try {
-      const result = await hydrateSnapshot({ userId: session.user.id, tenantId, request });
+    const sequence = ++refreshSequence.current;
+    return hydrateSnapshot({ userId: session.user.id, tenantId, request }).then(result => {
       if (
+        sequence !== refreshSequence.current ||
         activeWorkspace.current.userId !== session.user.id ||
         activeWorkspace.current.tenantId !== tenantId
       )
@@ -199,23 +209,27 @@ export default function Workspace() {
       } else {
         throw new Error("Cannot load the workspace.");
       }
-    } catch (e) {
-      if (activeWorkspace.current.userId === session.user.id && activeWorkspace.current.tenantId === tenantId)
+    }).catch(e => {
+      if (sequence === refreshSequence.current && activeWorkspace.current.userId === session.user.id && activeWorkspace.current.tenantId === tenantId) {
+        setData(null);
         setError(e instanceof Error ? e.message : "Cannot load the workspace.");
-    } finally {
-      if (!options.background) setLoading(false);
-    }
+      }
+    });
   }, [session, tenantId, request]);
+  const refresh = useCallback(async () => {
+    setLoading(true);
+    try { await refreshSnapshot(); }
+    finally { setLoading(false); }
+  }, [refreshSnapshot]);
   useEffect(() => {
-    void refresh();
+    void refreshSnapshot();
     if (session && tenantId) {
-      // One timer per tab is plenty: pause while hidden and refresh on return,
-      // so background tabs stop re-fetching the workspace every minute.
+      // Pause hidden tabs and avoid synchronizing all clients at once.
       const timer = setInterval(() => {
-        if (!document.hidden) void refresh({ background: true });
-      }, 120000);
+        if (!document.hidden) void refreshSnapshot();
+      }, 120000 + Math.random() * 30000);
       const onVisible = () => {
-        if (!document.hidden) void refresh({ background: true });
+        if (!document.hidden) void refreshSnapshot();
       };
       document.addEventListener("visibilitychange", onVisible);
       return () => {
@@ -223,7 +237,7 @@ export default function Workspace() {
         document.removeEventListener("visibilitychange", onVisible);
       };
     }
-  }, [refresh, session, tenantId]);
+  }, [refreshSnapshot, session, tenantId]);
   async function mutate(method: string, path: string, body?: any) {
     setBusy(true);
     try {
@@ -232,7 +246,7 @@ export default function Workspace() {
         body: body === undefined ? undefined : JSON.stringify(body),
       });
       // Reconcile quietly; the response already reflects this mutation.
-      await refresh({ background: true });
+      await refreshSnapshot();
       return result;
     } catch (e) {
       const message = e instanceof Error ? e.message : "The operation failed.";
@@ -245,10 +259,23 @@ export default function Workspace() {
   async function upload(path: string, file: File) {
     setBusy(true);
     try {
-      const form = new FormData();
-      form.set("file", file);
-      const result = await request(path, { method: "POST", body: form });
-      await refresh({ background: true });
+      const kind = path === "knowledge" ? "knowledge" : "media";
+      if (file.size > uploadLimits[kind])
+        throw new Error(`Choose a file up to ${uploadLimits[kind] / 1024 / 1024} MB.`);
+      let body: FormData | string;
+      if (file.size > directUploadThreshold) {
+        const info = { kind, name: file.name, type: file.type, size: file.size };
+        const ticket = await request("uploads", { method: "POST", body: JSON.stringify(info) });
+        const { error } = await supabase().storage.from(uploadBucket)
+          .uploadToSignedUrl(ticket.path, ticket.token, file);
+        if (error) throw new Error("Large file upload failed. Try again.");
+        body = JSON.stringify({ ...info, id: ticket.id });
+      } else {
+        body = new FormData();
+        body.set("file", file);
+      }
+      const result = await request(path, { method: "POST", body });
+      await refreshSnapshot();
       return result;
     } catch (e) {
       notify(e instanceof Error ? e.message : "Upload failed.", "error");
@@ -284,14 +311,14 @@ export default function Workspace() {
         <div className="sidebar-scrim" onClick={() => setSidebar(false)} />
       )}
       <aside className={`sidebar ${sidebar ? "is-open" : ""}`}>
-        <a className="brand" href="/" aria-label="Mori home">
+        <Link onClick={() => navigate("overview")} className="brand" href="/" aria-label="Mori home">
           <span className="brand-mark">
             <Leaf size={25} />
           </span>
           <span>
             mori<span className="brand-period">.</span>
           </span>
-        </a>
+        </Link>
         <button
           className="workspace-picker"
           onClick={() => setCreateWorkspace(true)}
@@ -498,7 +525,7 @@ export default function Workspace() {
                 {page === "team" && <TeamView />}
                 {page === "settings" && <SettingsView connectionNotice={facebookNotice} />}
                 {selected && (
-                  <ContactProfile
+                  <ContactProfile key={selected.id}
                     contact={selected}
                     onClose={() => setContactId(null)}
                   />

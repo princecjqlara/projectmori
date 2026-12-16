@@ -512,12 +512,6 @@ export function ContactProfile({
     [objections, setObjections] = useState(c.objections.join(", ")),
     [answers, setAnswers] = useState(c.form_answers),
     [zone, setZone] = useState(c.timezone || data.tenant.timezone);
-  useEffect(() => {
-    setNotes(c.notes);
-    setObjections(c.objections.join(", "));
-    setAnswers(c.form_answers);
-    setZone(c.timezone || data.tenant.timezone);
-  }, [c.id]);
   const orders = data.orders.filter((o) => o.contact_id === c.id),
     paid = orders.filter((o) => o.status === "paid"),
     messages = data.messages.filter((m) => m.contact_id === c.id),
@@ -954,7 +948,7 @@ export function ContactProfile({
       {tab === "conversation" && (
         <div className="profile-tab-content">
           <MessageThread contact={c} messages={messages} />
-          <Composer contact={c} />
+          <Composer key={c.id} contact={c} />
         </div>
       )}
       {tab === "orders" && (
@@ -1314,7 +1308,7 @@ export function InboxView() {
               contact={c}
               messages={data.messages.filter((m) => m.contact_id === c.id)}
             />
-            <Composer contact={c} />
+            <Composer key={c.id} contact={c} />
           </div>
         ) : (
           <Empty
@@ -1359,7 +1353,8 @@ function MessageThread({
                 {m.media_url &&
                   (m.media_type === "image" ? (
                     <a href={m.media_url} target="_blank" rel="noreferrer">
-                      <img src={m.media_url} alt="Conversation attachment" />
+                      {/* eslint-disable-next-line @next/next/no-img-element -- External Messenger attachments have unknown dimensions and expiring URLs. */}
+                      <img loading="lazy" referrerPolicy="no-referrer" src={m.media_url} alt="Conversation attachment" />
                     </a>
                   ) : (
                     <a href={m.media_url} target="_blank" rel="noreferrer">
@@ -1408,11 +1403,6 @@ function Composer({ contact }: { contact: Contact }) {
     } | null>(null);
   const file = useRef<HTMLInputElement>(null);
   const permission = messagePermission(contact, "agent");
-  useEffect(() => {
-    setText("");
-    setSupport(false);
-    setMedia(null);
-  }, [contact.id]);
   return (
     <form
       className="message-composer"

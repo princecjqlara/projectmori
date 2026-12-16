@@ -26,9 +26,15 @@ async function main() {
     });
     await check("Meta app Messenger webhook subscription", async () => {
       const subscriptions = await graphPages<{ object: string; callback_url: string; active: boolean; fields: { name: string }[] }>(`${appId}/subscriptions`, appToken);
-      const page = subscriptions.find(subscription => subscription.object === "page");
-      if (!page?.active || page.callback_url !== `${origin}/api/webhooks/facebook` ||
-        !facebookPageFields.every(field => page.fields.some(entry => entry.name === field))) throw new Error();
+      const pages = subscriptions.filter(subscription => subscription.object === "page");
+      const page = pages.find(p => p.callback_url === origin + "/api/webhooks/facebook") ?? pages[0];
+      const missing = facebookPageFields.filter(field => !page?.fields?.some(entry =>
+        (typeof entry === "string" ? entry : entry.name) === field));
+      if (!page?.active || page.callback_url !== `${origin}/api/webhooks/facebook` || missing.length) {
+        failed = true;
+        console.log("FAIL Page subscription", { active: !!page?.active, callbackMatches: page?.callback_url === origin + "/api/webhooks/facebook", missing });
+        return null;
+      }
       return "active, correct public callback, all required message fields subscribed";
     });
     await check("Public webhook verification and signature rejection", async () => {

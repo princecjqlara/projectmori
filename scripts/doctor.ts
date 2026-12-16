@@ -28,6 +28,10 @@ async function main() {
     checks.supabaseAuth = response.ok
       ? "reachable with publishable key"
       : `HTTP ${response.status}`;
+    if (response.ok) {
+      const settings = await response.json();
+      checks.facebookLogin = settings.external?.facebook ? "enabled" : "disabled in Supabase Auth";
+    }
     const admin = await fetch(`${url}/auth/v1/admin/users?page=1&per_page=1`, {
       headers: {
         apikey: process.env.SUPABASE_SECRET_KEY!,
@@ -72,8 +76,8 @@ async function main() {
   checks.embeddings = process.env.EMBEDDING_API_KEY
     ? "hybrid text + vector retrieval"
     : "full-text retrieval (no embedding API key)";
-  checks.worker =
-    "run npm run worker while the app is in use; production needs a persistent worker or authenticated cron";
+  checks.worker = (process.env.CRON_SECRET?.trim().length ?? 0) >= 16
+    ? "scheduler credential configured" : "scheduler disabled until CRON_SECRET is set";
   console.table(checks);
   await pool.end();
 }

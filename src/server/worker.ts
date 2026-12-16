@@ -163,7 +163,7 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
     }
   }
 }
-type WorkerJob = "recover" | "webhooks" | "touchpoints" | "sync";
+type WorkerJob = "recover" | "webhooks" | "touchpoints" | "sync" | "due";
 
 async function withWorkerLock<T>(job: () => Promise<T>): Promise<T | { busy: true }> {
   const pool = currentPool();
@@ -200,11 +200,12 @@ export async function recoverInterruptedWork() {
   return { recovered: true };
 }
 
-export async function processWebhookBatch(limit = 50, eventId?: string) {
+export async function processWebhookBatch(limit = 50, eventId?: string, deadline = Infinity) {
   const pool = currentPool();
   let events = 0;
   const pending = await pool.query<{ id: string; payload: Payload }>("select id,payload from mori_webhook_events where status='pending' and ($2::text is null or id=$2) order by created_at limit $1", [limit, eventId ?? null]);
   for (const row of pending.rows) {
+    if (Date.now() >= deadline) break;
     const claim = await pool.query("update mori_webhook_events set status='processing',attempts=attempts+1,updated_at=now() where id=$1 and status='pending'", [row.id]);
     if (!claim.rowCount) continue;
     try { for (const entry of row.payload.entry) for (const event of entry.messaging || []) await ingestFacebookEvent(entry.id, event); await pool.query("update mori_webhook_events set status='done',updated_at=now() where id=$1", [row.id]); events++; }
@@ -213,11 +214,12 @@ export async function processWebhookBatch(limit = 50, eventId?: string) {
   return { events };
 }
 
-export async function processTouchpointBatch(limit = 50) {
+export async function processTouchpointBatch(limit = 50, deadline = Infinity) {
   const pool = currentPool();
   let sent = 0;
   const due = await pool.query<Touchpoint & { tenant_id: string }>("select tp.* from mori_touchpoints tp join mori_tenants t on t.id=tp.tenant_id where t.bot_enabled and tp.status='scheduled' and tp.scheduled_at<=now() order by tp.scheduled_at limit $1", [limit]);
   for (const tp of due.rows) {
+    if (Date.now() >= deadline) break;
     const contact = await contactStore(pool, tp.tenant_id, tp.contact_id).read();
     const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tp.tenant_id])).rows[0];
     if (!tenant || !contact || !tenant.bot_enabled) continue;
@@ -232,16 +234,22 @@ export async function processTouchpointBatch(limit = 50) {
   return { sent };
 }
 
-export async function syncTenantBatch(limit = 3) {
+export async function syncTenantBatch(limit = 3, deadline = Infinity) {
   const pool = currentPool();
   let synced = 0;
   // Bounded per call: one tenant's ad sync can take tens of seconds on Facebook.
   // Ordered by the oldest successful tick so every tenant eventually gets a turn.
   const stale = await pool.query<{ id: string }>(
-    "select t.id from mori_tenants t left join mori_audit a on a.tenant_id=t.id and a.action='facebook.sync_tick' where t.automation_enabled or t.bot_enabled group by t.id order by max(a.created_at) nulls first limit $1",
+    `select t.id from mori_tenants t left join mori_audit a
+       on a.tenant_id=t.id and a.action in ('facebook.sync_tick','facebook.sync_failed')
+     where (t.automation_enabled or t.bot_enabled)
+       and exists(select 1 from mori_resources r where r.tenant_id=t.id and r.type='ad_account' and r.status='connected')
+     group by t.id having max(a.created_at) is null or max(a.created_at)<now()-interval '1 hour'
+     order by max(a.created_at) nulls first limit $1`,
     [limit],
   );
   for (const { id: tenantId } of stale.rows) {
+    if (Date.now() >= deadline) break;
     const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tenantId])).rows[0];
     if (!tenant) continue;
     try { await syncAds(tenant, null); await optimizeAds(tenant); await audit(pool, tenant.id, null, "facebook.sync_tick"); synced++; }
@@ -261,12 +269,20 @@ async function runOnShards<T>(job: () => Promise<T>) {
 }
 
 export async function runWorkerJob(job: WorkerJob = "webhooks") {
+  const start = Date.now();
+  const deadline = start + 180_000;
   return runOnShards(() => withWorkerLock(async () => {
     if (job === "recover") return recoverInterruptedWork();
     await checkWritable(currentPool());
-    if (job === "webhooks") return processWebhookBatch();
-    if (job === "touchpoints") return processTouchpointBatch();
-    return syncTenantBatch();
+    if (job === "webhooks") return processWebhookBatch(50, undefined, deadline);
+    if (job === "touchpoints") return processTouchpointBatch(50, deadline);
+    if (job === "due") {
+      const webhooks = await processWebhookBatch(50, undefined, start + 90_000);
+      const touchpoints = await processTouchpointBatch(50, start + 150_000);
+      const sync = await syncTenantBatch(3, deadline);
+      return { ...webhooks, ...touchpoints, ...sync };
+    }
+    return syncTenantBatch(3, deadline);
   }));
 }
 

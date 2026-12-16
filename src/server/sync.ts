@@ -2,7 +2,7 @@ import { DateTime } from "luxon";
 import { graph, graphPages } from "./facebook";
 import { decrypt } from "./crypto";
 import { currentPool, transaction, audit } from "./db";
-import { evaluateAd, moneyMinor } from "@/lib/domain";
+import { evaluateAd, indexCohorts, moneyMinor } from "@/lib/domain";
 import type { Tenant, Ad, Contact, Order, AdSpend } from "@/lib/types";
 type Account = {
   id: string;
@@ -141,6 +141,7 @@ export async function optimizeAds(tenant: Tenant) {
     [tenant.id],
   );
   let paused = 0;
+  const index = indexCohorts(contacts, orders, spend, tenant);
   for (const ad of ads) {
     const decision = evaluateAd(
       ad,
@@ -149,6 +150,7 @@ export async function optimizeAds(tenant: Tenant) {
       orders,
       tenant,
       DateTime.now().setZone(tenant.timezone).toISODate()!,
+      index,
     );
     if (decision.action !== "pause") continue;
     const { rows } = await pool.query<Account>(

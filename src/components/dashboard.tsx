@@ -1,4 +1,5 @@
 "use client";
+import Image from "next/image";
 import { useMemo, useState } from "react";
 import { DateTime } from "luxon";
 import {
@@ -36,9 +37,8 @@ import {
   Sparkline,
 } from "./ui";
 import {
-  cohortMetrics,
+  indexCohorts,
   aggregateMetrics,
-  dayKey,
   formPatterns,
   type CohortMetrics,
 } from "@/lib/domain";
@@ -50,21 +50,18 @@ function usePerformance() {
       DateTime.now().setZone(data.tenant.timezone).startOf("month"),
     ),
     [ad, setAd] = useState("all");
+  const index = useMemo(() => indexCohorts(data.contacts, data.orders, data.spend, data.tenant), [data]);
   const rows = useMemo(
     () =>
       Array.from({ length: month.daysInMonth || 30 }, (_, i) =>
-        cohortMetrics(
+        index.metrics(
           month.set({ day: i + 1 }).toISODate()!,
-          data.contacts,
-          data.orders,
-          data.spend,
-          data.tenant,
           ad === "all" ? undefined : ad,
         ),
       ),
-    [month, data, ad],
+    [month, index, ad],
   );
-  return { month, setMonth, ad, setAd, rows, totals: aggregateMetrics(rows) };
+  return { month, setMonth, ad, setAd, rows, index, totals: aggregateMetrics(rows) };
 }
 function exportCsv(rows: CohortMetrics[], currency: string) {
   const columns = [
@@ -374,11 +371,7 @@ function CalendarPanel({ p }: { p: ReturnType<typeof usePerformance> }) {
     if ((r.roas || 0) > 3) return "profit-deep";
     return "profit";
   }
-  const cohort = data.contacts.filter(
-    (c) =>
-      dayKey(c.first_inquiry_at, data.tenant.timezone) === row.day &&
-      (p.ad === "all" || c.source_ad_id === p.ad),
-  );
+  const cohort = p.index.contacts(row.day, p.ad === "all" ? undefined : p.ad);
   return (
     <section className="panel calendar-panel">
       <div className="panel-heading">
@@ -572,14 +565,7 @@ function CalendarPanel({ p }: { p: ReturnType<typeof usePerformance> }) {
                 {data.ads
                   .filter((a) => p.ad === "all" || a.id === p.ad)
                   .map((a) => {
-                    const m = cohortMetrics(
-                      row.day,
-                      data.contacts,
-                      data.orders,
-                      data.spend,
-                      data.tenant,
-                      a.id,
-                    );
+                    const m = p.index.metrics(row.day, a.id);
                     return (
                       <tr key={a.id}>
                         <td>{a.name}</td>
@@ -764,16 +750,7 @@ function CreativeTable({
         <tbody>
           {data.ads.slice(0, 4).map((ad, i) => {
             const totals = aggregateMetrics(
-              p.rows.map((r) =>
-                cohortMetrics(
-                  r.day,
-                  data.contacts,
-                  data.orders,
-                  data.spend,
-                  data.tenant,
-                  ad.id,
-                ),
-              ),
+              p.rows.map((r) => p.index.metrics(r.day, ad.id)),
             );
             return (
               <tr
@@ -783,7 +760,7 @@ function CreativeTable({
               >
                 <td>
                   <div className="creative-name">
-                    <span className="creative-thumb">{ad.thumbnail_url ? <img src={ad.thumbnail_url} alt="" /> : <Layers3 size={20} />}</span>
+                    <span className="creative-thumb">{ad.thumbnail_url ? <Image unoptimized width={240} height={240} src={ad.thumbnail_url} alt="" /> : <Layers3 size={20} />}</span>
                     <span>
                       <strong>{ad.creative_name}</strong>
                       <small>{ad.name}</small>
@@ -814,13 +791,7 @@ export function ReportsView() {
   const { data } = useApp();
   const p = usePerformance();
   const [stage, setStage] = useState("all");
-  const cohort = data.contacts.filter(
-    (c) =>
-      dayKey(c.first_inquiry_at, data.tenant.timezone).startsWith(
-        p.month.toFormat("yyyy-MM"),
-      ) &&
-      (p.ad === "all" || c.source_ad_id === p.ad),
-  );
+  const cohort = p.rows.flatMap(r => p.index.contacts(r.day, p.ad === "all" ? undefined : p.ad));
   const patterns = formPatterns(cohort).filter(
     (p) => stage === "all" || p.stage === stage,
   );

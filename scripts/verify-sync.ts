@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 async function main() {
   const { createClient } = await import("@supabase/supabase-js");
-  const { qaDatabase } = await import("./qa-support");
+  const { qaDatabase, cleanupQa } = await import("./qa-support");
   const client = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SECRET_KEY!,
@@ -137,21 +137,18 @@ async function main() {
     });
     assert.equal(rejected.json.results[0].status, "rejected");
     console.log("unsafe operation rejection: OK");
+    const concurrent = { ...mut, clientMutationId: randomUUID(), baseVersion: stored.updated_at };
+    const requests = await Promise.all(["alpha", "beta"].map(notes =>
+      call("sync/mutations", "POST", { ...concurrent, payload: { notes } }),
+    ));
+    const [first, second] = requests.map(r => r.json.results[0]);
+    assert.equal(first.status, "completed");
+    assert.deepEqual(first, second);
+    console.log("concurrent replay: OK");
     console.log("\nALL SYNC QA CHECKS PASSED");
   } finally {
     // Remove all test data explicitly by recorded IDs.
-    if (tenantId && userId) {
-      const { pool } = await import("../src/server/db");
-      await pool.query("delete from mori_sync_idempotency where tenant_id=$1", [tenantId]);
-      await pool.query("delete from mori_sync_changes where tenant_id=$1", [tenantId]);
-      await pool.query("delete from mori_audit where tenant_id=$1", [tenantId]);
-      await pool.query("delete from mori_contacts where tenant_id=$1", [tenantId]);
-      await pool.query("delete from mori_memberships where tenant_id=$1", [tenantId]);
-      await pool.query("delete from mori_tenants where id=$1", [tenantId]);
-      await client.auth.admin.deleteUser(userId);
-      await pool.end();
-      console.log("cleanup: done");
-    }
+    if (userId) await cleanupQa(tenantId ? [tenantId] : [], [userId]);
   }
 }
 main().catch((e) => {

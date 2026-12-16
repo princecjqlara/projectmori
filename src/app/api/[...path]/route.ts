@@ -16,6 +16,8 @@ import { pool, currentPool, onShard, transaction, audit } from "@/server/db";
 import { contactStore } from "@/server/contact-store";
 import { DEFAULT_FIELDS, DEFAULT_FOLLOWUPS, moneyMinor } from "@/lib/domain";
 import { businessProfileSchema } from "@/lib/business";
+import { snapshotResponse } from "@/server/snapshot-response";
+import { prepareUpload, readUpload } from "@/server/uploads";
 import { extractKnowledge, embed, answerKnowledge } from "@/server/knowledge";
 import { sendMessage } from "@/server/facebook";
 import { planTouchpoints } from "@/server/bot";
@@ -56,9 +58,9 @@ async function snapshot(ctx: Context) {
   // takes a recent window and inbox views fetch older history per conversation.
   const queries = {
     contacts:
-      "select * from mori_contacts where tenant_id=$1 order by first_inquiry_at desc",
+      "select * from mori_contacts where tenant_id=$1 order by first_inquiry_at desc,id",
     orders:
-      "select * from mori_orders where tenant_id=$1 order by created_at desc",
+      "select * from mori_orders where tenant_id=$1 order by created_at desc,id",
     ads: "select * from mori_ads where tenant_id=$1 order by name",
     spend:
       "select * from mori_spend where tenant_id=$1 and day>=(now() at time zone (select timezone from mori_tenants where id=$1))::date-90 order by day",
@@ -72,7 +74,7 @@ async function snapshot(ctx: Context) {
     touchpoints:
       "select * from mori_touchpoints where tenant_id=$1 and status in ('scheduled','sending','needs_human','blocked') order by scheduled_at",
     messages:
-      "select * from (select m.* from mori_messages m where m.tenant_id=$1 order by m.sent_at desc limit 2000) recent order by sent_at",
+      "select * from (select m.* from mori_messages m where m.tenant_id=$1 order by m.sent_at desc,id desc limit 2000) recent order by sent_at,id",
     audit:
       "select id,action,details,created_at from mori_audit where tenant_id=$1 order by created_at desc limit 100",
   };
@@ -149,11 +151,10 @@ const syncContactPayload = z
     timezone: z.string().max(100).nullable().optional(),
   })
   .strict();
-async function applySyncMutation(ctx: Context, envelope: MutationEnvelope) {
+async function applySyncMutation(ctx: Context, envelope: MutationEnvelope, contact: Contact) {
   if (envelope.operation !== "contact.update")
     throw new HttpError(400, "This change cannot be queued offline.");
   const body = syncContactPayload.parse(envelope.payload);
-  const contact = await contactFor(ctx, envelope.entityId);
   // A stale base version means the server row moved on; never silently overwrite it.
   if (
     envelope.baseVersion &&
@@ -171,79 +172,76 @@ async function applySyncMutation(ctx: Context, envelope: MutationEnvelope) {
     source: "offline_sync",
     fields: entries.map(([k]) => k),
   });
-  return (await ctx.db.query(
-    "select * from mori_contacts where tenant_id=$1 and id=$2",
-    [ctx.tenant.id, contact.id],
-  )).rows[0];
+  return contactFor(ctx, contact.id);
 }
-async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
-  if (!Array.isArray(envelopes) || envelopes.length > 20)
-    throw new HttpError(400, "Send at most 20 queued changes per batch.");
-  const results: {
-    clientMutationId: string;
-    status: "completed" | "conflict" | "rejected";
-    error?: string;
-    row?: unknown;
-  }[] = [];
-  for (const envelope of envelopes) {
-    const key = envelope?.clientMutationId;
-    if (!key || typeof key !== "string" || key.length > 255) {
-      results.push({ clientMutationId: String(key ?? ""), status: "rejected", error: "A valid idempotency key is required." });
-      continue;
-    }
-    const prior = (
-      await currentPool().query(
-        "select status,response from mori_sync_idempotency where tenant_id=$1 and idempotency_key=$2",
-        [ctx.tenant.id, key],
-      )
-    ).rows[0];
-    // Replaying a queued change returns the original result instead of duplicating writes.
-    if (prior?.status === "completed") {
-      results.push({ clientMutationId: key, status: "completed", row: prior.response });
-      continue;
-    }
-    try {
-      const row = await applySyncMutation(ctx, envelope);
-      await currentPool().query(
-        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
-         values ($1,$2,$3,'completed',$4, now()+interval '7 days')
-         on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
-        [ctx.tenant.id, key, envelope.operation, JSON.stringify(row)],
-      );
-      results.push({ clientMutationId: key, status: "completed", row });
-    } catch (error) {
-      const message =
-        error instanceof HttpError
-          ? error.message
-          : error instanceof z.ZodError
-            ? error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
-            : "The queued change could not be applied.";
-      await currentPool().query(
-        `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
-         values ($1,$2,$3,'failed',$4, now()+interval '7 days')
-         on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
-        [ctx.tenant.id, key, envelope.operation, JSON.stringify({ error: message })],
-      );
-      results.push({
-        clientMutationId: key,
-        status: error instanceof HttpError && error.status === 409 ? "conflict" : "rejected",
-        error: message,
-      });
-    }
+async function syncMutation(ctx: Context, envelope: MutationEnvelope) {
+  const { clientMutationId, operation } = envelope;
+  // Serialize concurrent edits and verify current Page access even on replay.
+  let contact: Contact;
+  try {
+    contact = await contactFor(ctx, envelope.entityId, true);
+  } catch (error) {
+    if (!(error instanceof HttpError || error instanceof z.ZodError)) throw error;
+    return { results: [{ clientMutationId, status: "rejected", error: "Contact unavailable." }] };
   }
-  return { results };
+  const digest = createHash("sha256")
+    .update(JSON.stringify([ctx.userId, contact.id, operation, clientMutationId]))
+    .digest("hex");
+  const key = `v1:${contactStore(ctx.db, ctx.tenant.id, contact.id).bucket}:${digest}`;
+  const [prior] = await syncMetadata(ctx,
+    `select idempotency_key=$2 as scoped,case when idempotency_key=$2 then response end as response
+     from mori_sync_idempotency where tenant_id=$1 and idempotency_key in ($2,$3)
+       and status='completed' and expires_at>now() order by scoped desc limit 1`,
+    [ctx.tenant.id, key, clientMutationId],
+  );
+  // Old entries have no actor binding. Neither disclose them nor repeat the edit.
+  if (prior && !prior.scoped)
+    return { results: [{ clientMutationId, status: "conflict", error: "Refresh to review this earlier change." }] };
+  if (prior) return { results: [{ clientMutationId, status: "completed", row: prior.response }] };
+
+  let result;
+  try {
+    const row = await applySyncMutation(ctx, envelope, contact);
+    result = { clientMutationId, status: "completed", row };
+  } catch (error) {
+    // Propagate database failures to roll back the whole transaction.
+    if (!(error instanceof HttpError || error instanceof z.ZodError)) throw error;
+    result = {
+      clientMutationId,
+      status: error instanceof HttpError && error.status === 409 ? "conflict" : "rejected",
+      error: error instanceof HttpError ? error.message : "Invalid contact fields.",
+    };
+  }
+  await syncMetadata(ctx,
+    `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
+     values ($1,$2,$3,$4,$5,now()+interval '7 days')
+     on conflict (tenant_id,idempotency_key) do update set status=excluded.status,
+       response=excluded.response,updated_at=now(),expires_at=excluded.expires_at`,
+    [ctx.tenant.id, key, operation, result.row ? "completed" : "failed",
+      JSON.stringify(result.row ?? { error: result.error })],
+  );
+  return { results: [result] };
 }
 
 export async function GET(request: Request, context: RouteContext) {
   const { path } = await context.params;
+  if (path.length === 1 && path[0] === "snapshot" ||
+      path.length === 2 && path.join("/") === "sync/bootstrap") {
+    try {
+      // Authenticate and apply RLS before considering any client-side ETag.
+      const value = await withTenant(request, path[0] === "snapshot" ? snapshot : syncBootstrap);
+      return snapshotResponse(value, request);
+    } catch (error) {
+      return apiError(error);
+    }
+  }
   return api(async () => {
+    if (path.length !== (path[0] === "sync" ? 2 : 1))
+      throw new HttpError(404, "Endpoint not found.");
     if (path[0] === "workspaces") {
       const user = await getUser(request);
       return listWorkspaces(user.id);
     }
-    if (path[0] === "snapshot") return withTenant(request, snapshot);
-    if (path[0] === "sync" && path[1] === "bootstrap")
-      return withTenant(request, syncBootstrap);
     if (path[0] === "sync" && path[1] === "changes")
       return withTenant(request, async (ctx) => {
         const since = z.coerce
@@ -260,6 +258,11 @@ export async function GET(request: Request, context: RouteContext) {
 
 export async function POST(request: Request, context: RouteContext) {
   const { path } = await context.params;
+  const validPath = path.length === 1 ||
+    (path.length === 2 && ["knowledge/search", "sync/mutations", "touchpoints/plan", "facebook/sync"].includes(path.join("/"))) ||
+    (path.length === 3 && path[0] === "contacts" && path[2] === "autofill");
+  if (!validPath) return apiError(new HttpError(404, "Endpoint not found."));
+  if (path[0] === "uploads") return api(() => withTenant(request, ctx => prepareUpload(ctx, request)));
   if (path[0] === "media") return uploadMedia(request);
   if (path[0] === "knowledge" && path[1] !== "search")
     return uploadKnowledge(request);
@@ -276,7 +279,7 @@ export async function POST(request: Request, context: RouteContext) {
           })
           .strict()
           .parse(await request.json());
-        return syncMutations(ctx, [envelope]);
+        return syncMutation(ctx, envelope);
       }),
     );
   return api(async () => {
@@ -330,7 +333,9 @@ export async function POST(request: Request, context: RouteContext) {
             manual: true,
             db: ctx.db,
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof Error && error.message === "JEV_HTTP_402")
+            throw new HttpError(503, "AI credits exhausted. Existing details were preserved.");
           throw new HttpError(
             502,
             "Jev could not complete autofill. Existing details were preserved. Check the AI connection and try again.",
@@ -519,6 +524,8 @@ async function recomputeContact(ctx: Context, contactId: string) {
 export async function PATCH(request: Request, context: RouteContext) {
   const { path } = await context.params;
   return api(async () => {
+    if (path.length !== (path[0] === "settings" ? 1 : 2))
+      throw new HttpError(404, "Endpoint not found.");
     if (path[0] === "contacts" && path[1])
       return withTenant(request, async (ctx) => {
         const contact = await contactFor(ctx, path[1]);
@@ -726,13 +733,14 @@ export async function DELETE(request: Request, context: RouteContext) {
     withTenant(
       request,
       async (ctx) => {
-        if (!["faqs", "knowledge"].includes(path[0]) || !path[1])
+        if (!["faqs", "knowledge"].includes(path[0]) || path.length !== 2)
           throw new HttpError(404, "Endpoint not found.");
         const table = path[0] === "faqs" ? "mori_faqs" : "mori_documents";
-        await ctx.db.query(
+        const deleted = await ctx.db.query(
           `delete from ${table} where tenant_id=$1 and id=$2`,
           [ctx.tenant.id, uuid.parse(path[1])],
         );
+        if (!deleted.rowCount) throw new HttpError(404, "Record not found.");
         await audit(ctx.db, ctx.tenant.id, ctx.userId, `${path[0]}.deleted`, {
           id: path[1],
         });
@@ -748,10 +756,7 @@ async function uploadKnowledge(request: Request) {
     withTenant(
       request,
       async (ctx) => {
-        const data = await request.formData();
-        const file = data.get("file");
-        if (!(file instanceof File))
-          throw new HttpError(400, "Choose a knowledge file.");
+        const file = await readUpload(ctx, request, "knowledge");
         const { rows } = await ctx.db.query(
           "insert into mori_documents (tenant_id,name) values ($1,$2) returning id",
           [ctx.tenant.id, file.name.slice(0, 250)],
@@ -759,7 +764,13 @@ async function uploadKnowledge(request: Request) {
         const id = rows[0].id;
         try {
           const chunks = await extractKnowledge(file);
-          for (let i = 0; i < chunks.length; i++) {
+          if (!process.env.EMBEDDING_API_KEY) {
+            await ctx.db.query(
+              `insert into mori_chunks (tenant_id,document_id,chunk_index,content)
+               select $1,$2,ordinality-1,content from unnest($3::text[]) with ordinality as parts(content,ordinality)`,
+              [ctx.tenant.id, id, chunks],
+            );
+          } else for (let i = 0; i < chunks.length; i++) {
             const vector = await embed(chunks[i]);
             await ctx.db.query(
               "insert into mori_chunks (tenant_id,document_id,chunk_index,content,embedding) values ($1,$2,$3,$4,$5::extensions.vector)",
@@ -796,11 +807,8 @@ async function uploadKnowledge(request: Request) {
 }
 async function uploadMedia(request: Request) {
   return api(() =>
-    withTenant(request, async () => {
-      const data = await request.formData();
-      const file = data.get("file");
-      if (!(file instanceof File) || file.size > 20 * 1024 * 1024)
-        throw new HttpError(400, "Select a media file smaller than 20 MB.");
+    withTenant(request, async (ctx) => {
+      const file = await readUpload(ctx, request, "media");
       const allowed = [
         "image/jpeg",
         "image/png",

@@ -2,14 +2,17 @@ import { qaAuth, qaUser, cleanupQa } from "./qa-support";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import https from "node:https";
+import http from "node:http";
 
 async function main() {
+  const local = process.argv.includes("--local");
+  const origin = local ? "http://127.0.0.1:3000" : process.env.APP_URL;
   const { pool } = await import("../src/server/db");
   const users: string[] = [], tenants: string[] = [], eventIds: string[] = [];
   function publicRequest(path: string, method = "GET", raw?: string, signature?: string) {
     return new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const url = new URL(path, process.env.APP_URL);
-      const request = https.request(url, {
+      const url = new URL(path, origin);
+      const request = (local ? http : https).request(url, {
         method, timeout: 20000,
         headers: raw ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(raw), "x-hub-signature-256": signature! } : {},
       }, response => {
@@ -22,7 +25,7 @@ async function main() {
     });
   }
   async function call(token: string, tenant: string, path: string, method = "GET", body?: unknown) {
-    const r = await fetch(new URL(`/api/${path}`, process.env.APP_URL), { method, headers: { Authorization: `Bearer ${token}`, "x-tenant-id": tenant, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const r = await fetch(new URL(`/api/${path}`, origin), { method, headers: { Authorization: `Bearer ${token}`, "x-tenant-id": tenant, "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: r.status, data: await r.json() };
   }
   try {
@@ -57,6 +60,19 @@ async function main() {
     assert.deepEqual(ms.data.contacts.map((c: any) => c.id), [ca.data.id]);
     assert.deepEqual(ms.data.resources.map((r: any) => r.id), [pa]);
     assert.ok(ms.data.resources.every((r: any) => !('token_encrypted' in r)));
+    if (local) {
+      const feed = await call(tm, aid, "sync/changes");
+      assert.equal(feed.data.reset_required, true);
+      assert.deepEqual(feed.data.changes, []);
+      const ownerFeed = await call(ta, aid, "sync/changes");
+      assert.equal(ownerFeed.data.changes.length, 2);
+      assert.ok(!JSON.stringify(ownerFeed.data).includes("token_encrypted"));
+      const mutation = { clientMutationId: randomUUID(), operation: "contact.update", entityId: cb.data.id, payload: { notes: "private" } };
+      assert.equal((await call(ta, aid, "sync/mutations", "POST", mutation)).data.results[0].status, "completed");
+      const denied = (await call(tm, aid, "sync/mutations", "POST", mutation)).data.results[0];
+      assert.equal(denied.status, "rejected");
+      assert.equal(denied.row, undefined);
+    }
     assert.equal((await call(tm, aid, "settings", "PATCH", { name: "Blocked" })).status, 403);
     assert.equal((await call(tm, aid, `contacts/${cb.data.id}`, "PATCH", { notes: "Blocked" })).status, 404);
     assert.equal((await call(tm, aid, "members", "POST", { email: b.email, name: "Blocked", role: "admin", assignments: [] })).status, 403);
@@ -84,8 +100,12 @@ async function main() {
     assert.equal((await publicRequest("/api/webhooks/facebook", "POST", raw, signature)).status, 200);
     assert.equal((await pool.query("select id from mori_webhook_events where id=$1", [id])).rowCount, 1);
     console.log("PASS: public callback verification, invalid token/signature rejection, durable queue acknowledgement, and duplicate delivery suppression. Waiting for the running worker…");
+    if (local) {
+      const { processWebhookBatch } = await import("../src/server/worker");
+      await processWebhookBatch(1, id);
+    }
     let state = "pending";
-    for (let attempt = 0; attempt < 24; attempt++) {
+    for (let attempt = 0; attempt < 48; attempt++) {
       state = (await pool.query("select status from mori_webhook_events where id=$1", [id])).rows[0]?.status;
       if (state === "done" || state === "failed") break;
       await new Promise(resolve => setTimeout(resolve, 2500));
@@ -96,8 +116,9 @@ async function main() {
     const messages = (await pool.query("select * from mori_messages where tenant_id=$1 and external_id=$2", [aid, mid])).rows;
     assert.equal(messages.length, 1); assert.equal(messages[0].direction, "inbound");
     assert.equal((await pool.query("select id from mori_messages where tenant_id=$1 and direction='outbound'", [aid])).rowCount, 0);
-    console.log("PASS: the running worker ingested the signed public event once, created the correct tenant contact/message, preserved inquiry time, and sent no customer messages.");
-    const r = await fetch(`https://graph.facebook.com/v23.0/${process.env.FACEBOOK_APP_ID}/subscriptions`, { headers: { Authorization: `Bearer ${process.env.FACEBOOK_APP_ID}|${process.env.FACEBOOK_APP_SECRET}` } });
+    console.log("PASS: the worker ingested the signed event once, created the correct tenant contact/message, preserved inquiry time, and sent no customer messages.");
+    if (local) return;
+    const r = await fetch(`https://graph.facebook.com/${process.env.FACEBOOK_GRAPH_VERSION || "v23.0"}/${process.env.FACEBOOK_APP_ID}/subscriptions`, { headers: { Authorization: `Bearer ${process.env.FACEBOOK_APP_ID}|${process.env.FACEBOOK_APP_SECRET}` } });
     const subscriptions = await r.json(); assert.ok(r.ok, "Meta subscription lookup");
     const page = subscriptions.data?.find((s: any) => s.object === "page" && s.callback_url === `${process.env.APP_URL}/api/webhooks/facebook`);
     assert.ok(page?.active, "Meta Page webhook must be active for the current public URL");

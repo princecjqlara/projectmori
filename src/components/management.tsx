@@ -1,5 +1,6 @@
 "use client";
-import { useState, useRef } from "react";
+import Image from "next/image";
+import { useState, useRef, useMemo } from "react";
 import { DateTime } from "luxon";
 import {
   Plus,
@@ -47,7 +48,7 @@ import {
   formatPercent,
   formatDate,
 } from "./ui";
-import { evaluateAd, aggregateMetrics, cohortMetrics } from "@/lib/domain";
+import { evaluateAd, aggregateMetrics, indexCohorts } from "@/lib/domain";
 import type { Member, IntakeField } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
@@ -59,6 +60,7 @@ export function AdsView() {
   const today = DateTime.now().setZone(data.tenant.timezone).toISODate()!;
   const month = DateTime.now().setZone(data.tenant.timezone).startOf("month");
   const ads = data.ads.filter((a) => filter === "all" || a.status === filter);
+  const index = useMemo(() => indexCohorts(data.contacts, data.orders, data.spend, data.tenant), [data]);
   return (
     <>
       <div className="page-heading">
@@ -129,15 +131,12 @@ export function AdsView() {
             data.orders,
             data.tenant,
             today,
+            index,
           );
           const totals = aggregateMetrics(
             Array.from({ length: month.daysInMonth || 30 }, (_, d) =>
-              cohortMetrics(
+              index.metrics(
                 month.set({ day: d + 1 }).toISODate()!,
-                data.contacts,
-                data.orders,
-                data.spend,
-                data.tenant,
                 ad.id,
               ),
             ),
@@ -146,7 +145,7 @@ export function AdsView() {
             <article className="ad-card panel" key={ad.id}>
               <div className={`ad-art art-${i % 4}`}>
                 {ad.thumbnail_url ? (
-                  <img src={ad.thumbnail_url} alt={ad.creative_name} />
+                  <Image unoptimized width={240} height={240} src={ad.thumbnail_url} alt={ad.creative_name} />
                 ) : (
                   <div className="creative-placeholder"><Layers3 size={30} /><span>Preview unavailable</span></div>
                 )}
