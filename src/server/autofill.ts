@@ -13,7 +13,8 @@ import {
   jevConfiguration,
   type Question,
 } from "./jev";
-import { pool, transaction, audit, type DB } from "./db";
+import { currentPool, transaction, audit, type DB } from "./db";
+import { contactStore } from "./contact-store";
 
 export type CustomerText = {
   id: string;
@@ -319,7 +320,7 @@ export async function autofillContact(
   )
     return unchanged;
   const messages = await readAutofillMessages(
-    options.db || pool,
+    options.db || currentPool(),
     tenant.id,
     contact.id,
   );
@@ -330,12 +331,7 @@ export async function autofillContact(
   )
     return { ...unchanged, review: result.review };
   return transaction(async (db) => {
-    const current = (
-      await db.query<Contact>(
-        "select * from mori_contacts where tenant_id=$1 and id=$2 for update",
-        [tenant.id, contact.id],
-      )
-    ).rows[0];
+    const current = await contactStore(db, tenant.id, contact.id).read(true);
     if (!current) return unchanged;
     if (options.actorId) {
       await db.query("select set_config('request.jwt.claims',$1,true)", [

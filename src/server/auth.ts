@@ -1,7 +1,9 @@
 import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { transaction, type DB } from "./db";
+import { checkWritable, workspaceShard } from "./workspace-shards";
+import { ShardUnavailable } from "./shard-limits";
+import { onShard, transaction, type DB } from "./db";
 import type { Role, Tenant } from "@/lib/types";
 export class HttpError extends Error {
   constructor(
@@ -33,7 +35,8 @@ export async function withTenant<T>(
 ) {
   const user = await getUser(request);
   const tenantId = z.uuid().parse(request.headers.get("x-tenant-id"));
-  return transaction(async (db) => {
+  const shard = await workspaceShard(tenantId);
+  return onShard(shard, () => transaction(async (db) => {
     const { rows } = await db.query(
       "select t.*,m.role from mori_tenants t join mori_memberships m on m.tenant_id=t.id where t.id=$1 and m.user_id=$2",
       [tenantId, user.id],
@@ -45,15 +48,19 @@ export async function withTenant<T>(
         403,
         "This action requires a workspace administrator.",
       );
+    if (!["GET", "HEAD", "DELETE"].includes(request.method)) await checkWritable(db);
     return handler({
       db,
       tenant: rows[0],
       userId: user.id,
       role: rows[0].role,
     });
-  }, user.id);
+  }, user.id));
 }
 export function apiError(error: unknown) {
+  if (error instanceof ShardUnavailable ||
+      (error && typeof error === "object" && "code" in error && ["PM450", "53100", "25006"].includes(String(error.code))))
+    return NextResponse.json({ error: new ShardUnavailable().message }, { status: 503 });
   if (error instanceof SyntaxError)
     return NextResponse.json(
       { error: "The request body is not valid JSON." },
@@ -78,7 +85,7 @@ export function apiError(error: unknown) {
     typeof error === "object" && error && "code" in error
       ? String(error.code)
       : "INTERNAL";
-  console.error("Mori request failed:", code);
+  console.error("Mori request failed:", /^[A-Z0-9_]{1,32}$/.test(code) ? code : "INTERNAL");
   return NextResponse.json(
     {
       error:

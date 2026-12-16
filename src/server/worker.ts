@@ -1,5 +1,6 @@
-import { DateTime } from "luxon";
-import { pool, transaction, audit } from "./db";
+import { checkedShards, checkWritable } from "./workspace-shards";
+import { currentPool, onShard, transaction, audit } from "./db";
+import { contactStore } from "./contact-store";
 import { botReply } from "./bot";
 import { autofillContact } from "./autofill";
 import { isOptOutMessage } from "@/lib/intake";
@@ -24,6 +25,7 @@ type RemoteEvent = {
 };
 type Payload = { entry: { id: string; messaging?: RemoteEvent[] }[] };
 export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
+  const pool = currentPool();
   if (
     event.message?.is_echo ||
     !event.sender?.id ||
@@ -164,31 +166,47 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
 type WorkerJob = "recover" | "webhooks" | "touchpoints" | "sync";
 
 async function withWorkerLock<T>(job: () => Promise<T>): Promise<T | { busy: true }> {
+  const pool = currentPool();
   const lock = await pool.connect();
-  const acquired = (await lock.query("select pg_try_advisory_lock(hashtext('mori_worker')) as ok")).rows[0].ok;
-  if (!acquired) { lock.release(); return { busy: true }; }
-  try { return await job(); }
-  finally { await lock.query("select pg_advisory_unlock(hashtext('mori_worker'))"); lock.release(); }
+  let discard = true;
+  try {
+    const acquired = (await lock.query("select pg_try_advisory_lock(hashtext('mori_worker')) as ok")).rows[0].ok;
+    if (!acquired) {
+      discard = false;
+      return { busy: true };
+    }
+    try { return await job(); }
+    finally {
+      await lock.query("select pg_advisory_unlock(hashtext('mori_worker'))");
+      discard = false;
+    }
+  } finally {
+    lock.release(discard);
+  }
 }
 
 export async function recoverInterruptedWork() {
-  await pool.query("update mori_touchpoints set status='needs_human',reason='Worker interrupted; check delivery before retrying' where status='sending' and scheduled_at<now()-interval '15 minutes'");
-  await pool.query("update mori_webhook_events set status='failed',error='Worker interrupted; inspect messages before replaying' where status='processing' and updated_at<now()-interval '15 minutes'");
-  await pool.query("update mori_messages set status='needs_review' where direction='outbound' and status='sending' and sent_at<now()-interval '15 minutes'");
+  const pool = currentPool();
   // Retention: these tables grow on every sync/served request; sweep them each tick.
   await pool.query("delete from mori_sync_changes where occurred_at<now()-interval '7 days'");
   await pool.query("delete from mori_sync_idempotency where expires_at is not null and expires_at<now()");
   await pool.query("delete from mori_webhook_events where status='done' and updated_at<now()-interval '7 days'");
   await pool.query("delete from mori_audit where created_at<now()-interval '90 days'");
   await pool.query("delete from mori_referrals where occurred_at<now()-interval '30 days'");
+  await checkWritable(pool);
+  await pool.query("update mori_touchpoints set status='needs_human',reason='Worker interrupted; check delivery before retrying' where status='sending' and scheduled_at<now()-interval '15 minutes'");
+  await pool.query("update mori_webhook_events set status='failed',error='Worker interrupted; inspect messages before replaying' where status='processing' and updated_at<now()-interval '15 minutes'");
+  await pool.query("update mori_messages set status='needs_review' where direction='outbound' and status='sending' and sent_at<now()-interval '15 minutes'");
   return { recovered: true };
 }
 
-export async function processWebhookBatch(limit = 50) {
+export async function processWebhookBatch(limit = 50, eventId?: string) {
+  const pool = currentPool();
   let events = 0;
-  const pending = await pool.query<{ id: string; payload: Payload }>("select id,payload from mori_webhook_events where status='pending' order by created_at limit $1", [limit]);
+  const pending = await pool.query<{ id: string; payload: Payload }>("select id,payload from mori_webhook_events where status='pending' and ($2::text is null or id=$2) order by created_at limit $1", [limit, eventId ?? null]);
   for (const row of pending.rows) {
-    await pool.query("update mori_webhook_events set status='processing',attempts=attempts+1,updated_at=now() where id=$1", [row.id]);
+    const claim = await pool.query("update mori_webhook_events set status='processing',attempts=attempts+1,updated_at=now() where id=$1 and status='pending'", [row.id]);
+    if (!claim.rowCount) continue;
     try { for (const entry of row.payload.entry) for (const event of entry.messaging || []) await ingestFacebookEvent(entry.id, event); await pool.query("update mori_webhook_events set status='done',updated_at=now() where id=$1", [row.id]); events++; }
     catch { await pool.query("update mori_webhook_events set status='failed',error='Processing failed; inspect before replaying',updated_at=now() where id=$1", [row.id]); }
   }
@@ -196,16 +214,18 @@ export async function processWebhookBatch(limit = 50) {
 }
 
 export async function processTouchpointBatch(limit = 50) {
+  const pool = currentPool();
   let sent = 0;
-  const due = await pool.query<Touchpoint & { tenant_id: string }>("select * from mori_touchpoints where status='scheduled' and scheduled_at<=now() order by scheduled_at limit $1", [limit]);
+  const due = await pool.query<Touchpoint & { tenant_id: string }>("select tp.* from mori_touchpoints tp join mori_tenants t on t.id=tp.tenant_id where t.bot_enabled and tp.status='scheduled' and tp.scheduled_at<=now() order by tp.scheduled_at limit $1", [limit]);
   for (const tp of due.rows) {
-    const contact = (await pool.query<Contact>("select * from mori_contacts where tenant_id=$1 and id=$2", [tp.tenant_id, tp.contact_id])).rows[0];
+    const contact = await contactStore(pool, tp.tenant_id, tp.contact_id).read();
     const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tp.tenant_id])).rows[0];
     if (!tenant || !contact || !tenant.bot_enabled) continue;
     const stopped = contact.opted_out || contact.stage === "converted" || ["stopped", "human"].includes(contact.bot_state);
     const permission = messagePermission(contact, "bot", Date.now(), process.env.FACEBOOK_AD_WINDOW_ENABLED === "true");
     if (stopped || !permission.allowed || Date.now() - Date.parse(tp.scheduled_at) > 3 * 3600000) { await pool.query("update mori_touchpoints set status=$2,reason=$3 where id=$1", [tp.id, stopped ? "cancelled" : "needs_human", stopped ? "Contact converted, opted out, or in human care" : !permission.allowed ? permission.reason : "Scheduled time passed by more than three hours"]); continue; }
-    await pool.query("update mori_touchpoints set status='sending' where id=$1", [tp.id]);
+    const claim = await pool.query("update mori_touchpoints set status='sending' where tenant_id=$1 and contact_id=$2 and id=$3 and status='scheduled' and scheduled_at<=now()", [tp.tenant_id, tp.contact_id, tp.id]);
+    if (!claim.rowCount) continue;
     try { await sendMessage(pool, tenant.id, contact, tp.template, "bot"); await pool.query("update mori_touchpoints set status='sent' where id=$1", [tp.id]); sent++; }
     catch { await pool.query("update mori_touchpoints set status='needs_human',reason='Delivery failed or uncertain; inspect before retrying' where id=$1", [tp.id]); }
   }
@@ -213,6 +233,7 @@ export async function processTouchpointBatch(limit = 50) {
 }
 
 export async function syncTenantBatch(limit = 3) {
+  const pool = currentPool();
   let synced = 0;
   // Bounded per call: one tenant's ad sync can take tens of seconds on Facebook.
   // Ordered by the oldest successful tick so every tenant eventually gets a turn.
@@ -229,10 +250,32 @@ export async function syncTenantBatch(limit = 3) {
   return { synced, remaining: stale.rows.length === limit };
 }
 
+async function runOnShards<T>(job: () => Promise<T>) {
+  const configured = await checkedShards();
+  const results = await Promise.allSettled(configured.map(shard => onShard(shard, job)));
+  const values = results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  return values.length === 1 ? values[0] : { shards: values };
+}
+
 export async function runWorkerJob(job: WorkerJob = "webhooks") {
-  return withWorkerLock(async () => job === "recover" ? recoverInterruptedWork() : job === "webhooks" ? processWebhookBatch() : job === "touchpoints" ? processTouchpointBatch() : syncTenantBatch());
+  return runOnShards(() => withWorkerLock(async () => {
+    if (job === "recover") return recoverInterruptedWork();
+    await checkWritable(currentPool());
+    if (job === "webhooks") return processWebhookBatch();
+    if (job === "touchpoints") return processTouchpointBatch();
+    return syncTenantBatch();
+  }));
 }
 
 export async function runTick() {
-  return withWorkerLock(async () => { await recoverInterruptedWork(); const webhooks = await processWebhookBatch(20); const touchpoints = await processTouchpointBatch(20); const sync = await syncTenantBatch(2); return { events: webhooks.events, sent: touchpoints.sent, synced: sync.synced }; });
+  return runOnShards(() => withWorkerLock(async () => {
+    await recoverInterruptedWork();
+    const webhooks = await processWebhookBatch(20);
+    const touchpoints = await processTouchpointBatch(20);
+    const sync = await syncTenantBatch(2);
+    return { events: webhooks.events, sent: touchpoints.sent, synced: sync.synced };
+  }));
 }

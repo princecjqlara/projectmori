@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { decrypt, encrypt, safeEqual } from "@/server/crypto";
 import { graph, graphPages } from "@/server/facebook";
-import { pool, transaction, audit } from "@/server/db";
+import { workspaceShard, withPageClaim, checkWritable } from "@/server/workspace-shards";
+import { onShard, type Shard, transaction, audit } from "@/server/db";
 import {
   exchangeFacebookToken, facebookConfiguration, facebookFailureDetails,
   facebookPageFields, facebookPagePermissions, facebookNonceCookie, facebookCallbackPath,
@@ -20,6 +21,7 @@ export async function GET(request: NextRequest) {
   const home = new URL("/", request.url);
   const issues = new Set<FacebookConnectionIssue>();
   let stage: FacebookConnectionIssue = "configuration";
+  let destination: Shard | undefined;
   let actor: z.infer<typeof stateSchema> | undefined;
   let connectedPages = 0, connectedAccounts = 0;
   const report = (issue: FacebookConnectionIssue, error?: unknown, pageId?: string) => {
@@ -35,11 +37,13 @@ export async function GET(request: NextRequest) {
     const nonce = request.cookies.get(facebookNonceCookie)?.value;
     if (!nonce || !safeEqual(nonce, state.nonce) || state.exp <= Date.now()) throw new Error();
     stage = "administrator";
-    const membership = await pool.query(
+    const shard = destination = await workspaceShard(state.tenantId);
+    const membership = await shard.pool.query(
       "select role from mori_memberships where tenant_id=$1 and user_id=$2",
       [state.tenantId, state.userId],
     );
     if (!["head", "admin"].includes(membership.rows[0]?.role)) throw new Error();
+    await checkWritable(shard.pool);
     actor = state;
     stage = "cancelled";
     if (params.has("error")) throw new Error();
@@ -66,7 +70,7 @@ export async function GET(request: NextRequest) {
           const pageToken = page.access_token;
           if (!pageToken) throw new Error();
           // Save Pages independently so another Page or ad account cannot roll them back.
-          await transaction(async db => {
+          await onShard(shard, () => withPageClaim(page.id, () => transaction(async db => {
             pageStage = "administrator";
             const current = await db.query(
               "select role from mori_memberships where tenant_id=$1 and user_id=$2 for share",
@@ -97,7 +101,7 @@ export async function GET(request: NextRequest) {
               [state.tenantId, page.id, page.name, encrypt(pageToken), state.userId],
             );
             await audit(db, state.tenantId, state.userId, "facebook.page_connected", { page_id: page.id });
-          });
+          })));
           connectedPages++;
         } catch (error) {
           const details = facebookFailureDetails(error);
@@ -110,7 +114,7 @@ export async function GET(request: NextRequest) {
     if (granted.has("ads_read") || granted.has("ads_management")) {
       try {
         const accounts = await graphPages<Account>("me/adaccounts", token, { fields: "id,name,currency,timezone_name" });
-        await transaction(async db => {
+        await onShard(shard, () => transaction(async db => {
           const current = await db.query(
             "select role from mori_memberships where tenant_id=$1 and user_id=$2 for share",
             [state.tenantId, state.userId],
@@ -121,7 +125,7 @@ export async function GET(request: NextRequest) {
             [state.tenantId, account.id, account.name, account.currency, account.timezone_name, encrypt(token), state.userId],
           );
           if (accounts.length) await audit(db, state.tenantId, state.userId, "facebook.ad_accounts_connected", { ad_accounts: accounts.length });
-        });
+        }));
         connectedAccounts = accounts.length;
       } catch (error) { report("ad_accounts", error); }
     } else report("ad_accounts");
@@ -130,9 +134,9 @@ export async function GET(request: NextRequest) {
     report(stage, error);
     home.searchParams.set("facebook", "failed");
   }
-  if (actor) {
+  if (actor && destination) {
     try {
-      await audit(pool, actor.tenantId, actor.userId, `facebook.${home.searchParams.get("facebook")}`, {
+      await audit(destination.pool, actor.tenantId, actor.userId, `facebook.${home.searchParams.get("facebook")}`, {
         pages: connectedPages, ad_accounts: connectedAccounts, issues: [...issues],
       });
     } catch (error) {

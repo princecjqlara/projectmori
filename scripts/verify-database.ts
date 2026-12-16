@@ -2,11 +2,28 @@ import { config } from "dotenv";
 config({ path: ".env.local", quiet: true });
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { contactBucket } from "../src/server/contact-shards";
 async function main() {
   const { pool } = await import("../src/server/db");
   const db = await pool.connect();
   try {
     await db.query("begin");
+    const applied = await db.query("select name,checksum from mori_migrations order by name");
+    for (const migration of applied.rows) {
+      assert.match(migration.name, /^\d+_[a-z0-9_]+\.sql$/);
+      const sql = await readFile(`supabase/migrations/${migration.name}`);
+      const lf = sql.toString("utf8").replace(/\r\n/g, "\n");
+      assert.ok([lf, lf.replace(/\n/g, "\r\n")].some(text =>
+        createHash("sha256").update(text).digest("hex") === migration.checksum), migration.name);
+    }
+    const unprotected = await db.query(`
+      select tablename from pg_tables where schemaname='public' and tablename like 'mori_%'
+        and tablename <> 'mori_migrations' and not rowsecurity
+    `);
+    assert.deepEqual(unprotected.rows, []);
+    console.log("Verified applied migration checksums:", applied.rowCount, "and application table RLS.");
     const a = randomUUID(),
       b = randomUUID(),
       member = randomUUID(),
@@ -138,9 +155,29 @@ async function main() {
       ).rows.length,
       2,
     );
-    console.log(
-      "PASS: tenant isolation, Page assignment, token protection, write isolation, inbound timestamp and AI evidence protection, paid-order conversion, refund reversal, and head visibility.",
+    console.log("PASS: tenant and Page isolation, token and evidence protection, paid-order conversion, refund reversal, head visibility.");
+    const { checkWritable } = await import("../src/server/workspace-shards");
+    await checkWritable(db);
+    await db.query("reset role");
+    await db.query("set local lock_timeout = '2s'");
+    if (!(await db.query("select to_regclass('mori_private.contact_placement') as placement")).rows[0].placement)
+      await db.query(await readFile("supabase/migrations/202612160001_contact_sharding.sql", "utf8"));
+    await db.query(
+      "insert into mori_messages (tenant_id,contact_id,direction,sender) select $1,$2,'inbound','contact' from generate_series(1,3)",
+      [a, c1],
     );
+    await db.query(
+      "insert into mori_touchpoints (tenant_id,contact_id,day_number,scheduled_at,status,template) select $1,$2,n,now(),'blocked','QA' from generate_series(1,2) n",
+      [a, c1],
+    );
+    const placement = await db.query(
+      "select bucket,messages,orders,touchpoints,owner_id from mori_private.contact_load join mori_private.contact_placement using(bucket) where tenant_id=$1 and contact_id=$2",
+      [a, c1],
+    );
+    assert.deepEqual(placement.rows, [{
+      bucket: contactBucket(a, c1), messages: 3, orders: 1, touchpoints: 2, owner_id: "primary",
+    }]);
+    console.log("PASS: contact placement and exact child counts for messages, orders and touchpoints.");
   } catch (e) {
     console.error(
       "Database verification failed:",

@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { sign, safeEqual } from "@/server/crypto";
-import { pool } from "@/server/db";
+import { queueWebhook } from "@/server/workspace-shards";
 import { createHash } from "node:crypto";
 export const runtime = "nodejs";
 export async function GET(request: Request) {
@@ -40,10 +40,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ received: true });
     const id = createHash("sha256").update(raw).digest("hex");
     // Acknowledge only after durable storage. A separate worker handles AI and sends.
-    await pool.query(
-      "insert into mori_webhook_events (id,payload) values ($1,$2) on conflict (id) do nothing",
-      [id, JSON.stringify(payload)],
-    );
+    await queueWebhook(id, payload);
     return NextResponse.json({ received: true });
   } catch {
     return new Response("Unable to queue event", { status: 503 });

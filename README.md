@@ -121,6 +121,8 @@ The webhook validates HMAC signatures and stores events before acknowledgement. 
 
 ## Database and checks
 
+See [workspace sharding and storage limits](docs/workspace-sharding.md) for multi-database setup. Run `npm run db:capacity` to check all configured databases.
+
 ```powershell
 npm run db:migrate
 npm test

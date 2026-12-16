@@ -1,11 +1,15 @@
 import { config } from "dotenv";
 config({ path: ".env.local", quiet: true });
 async function main() {
-  const { pool, transaction } = await import("../src/server/db");
+  const { closePools, onShard, shards, transaction } = await import("../src/server/db");
   const { readdir, readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
   try {
-    await transaction(async (db) => {
+    const target = process.argv[2] ?? "primary";
+    const shard = shards.find(item => item.id === target);
+    if (!shard || process.argv.length > 3) throw new Error("Unknown migration target.");
+    await onShard(shard, () => transaction(async (db) => {
+      await db.query("select set_config('mori.shard_id',$1,true)", [shard.id]);
       await db.query(
         "select pg_advisory_xact_lock(hashtext('mori_migrations'))",
       );
@@ -25,7 +29,10 @@ async function main() {
           [name],
         );
         if (rows[0]) {
-          if (rows[0].checksum !== checksum)
+          // The original runner hashed working tree bytes, which vary across OSes.
+          const lf = sql.replace(/\r\n/g, "\n");
+          if (![lf, lf.replace(/\n/g, "\r\n")].some(text =>
+            createHash("sha256").update(text).digest("hex") === rows[0].checksum))
             throw new Error("An applied migration was modified.");
           continue;
         }
@@ -36,8 +43,10 @@ async function main() {
         );
         console.log("Applied:", name);
       }
-    });
-    console.log("Database migrations are up to date.");
+      const { rows } = await db.query("select shard_id from mori_private.storage");
+      if (rows[0]?.shard_id !== shard.id) throw new Error("Shard identity mismatch.");
+    }));
+    console.log("Database migrations are up to date for", target);
   } catch (e) {
     const code =
       e && typeof e === "object" && "code" in e ? String(e.code) : "UNKNOWN";
@@ -48,7 +57,7 @@ async function main() {
     );
     process.exitCode = 1;
   } finally {
-    await pool.end();
+    await closePools();
   }
 }
 main();

@@ -8,7 +8,7 @@ const mocks = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
 vi.mock("../src/server/db", () => ({
-  pool: { query: mocks.query },
+  currentPool: () => ({ query: mocks.query }),
   audit: mocks.audit,
 }));
 vi.mock("../src/server/facebook", () => ({ sendMessage: mocks.send }));

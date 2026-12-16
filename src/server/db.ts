@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { shardConfig } from "./shard-limits";
 import { Pool, types, type PoolClient } from "pg";
 import { readFileSync } from "node:fs";
 import { rootCertificates } from "node:tls";
@@ -7,15 +9,13 @@ types.setTypeParser(20, (value) => Number(value));
 types.setTypeParser(1700, (value) => Number(value));
 types.setTypeParser(1082, (value) => value);
 types.setTypeParser(1184, (value) => new Date(value).toISOString());
-const globalDb = globalThis as unknown as { moriPool?: Pool };
-export const pool =
-  globalDb.moriPool ??
-  new Pool({
-    connectionString: process.env.DATABASE_URL,
+
+function createPool(connectionString: string | undefined) {
+  const pool = new Pool({
+    connectionString,
     max: 8,
     connectionTimeoutMillis: 12000,
     idleTimeoutMillis: 30000,
-    // Uses the operating system certificate trust store; no TLS verification bypass.
     ssl: {
       rejectUnauthorized: true,
       ca: [
@@ -24,7 +24,6 @@ export const pool =
       ],
     },
   });
-if (pool.listenerCount("error") === 0) {
   // pg removes a broken idle connection itself. Handle the event so a network
   // reset does not crash the worker or dump connection details into its logs.
   pool.on("error", (error: Error & { code?: string }) => {
@@ -33,14 +32,43 @@ if (pool.listenerCount("error") === 0) {
       : "CONNECTION_ERROR";
     console.error("Mori idle database connection closed:", code);
   });
+  return pool;
 }
-if (process.env.NODE_ENV !== "production") globalDb.moriPool = pool;
+
+export type Shard = { id: string; pool: Pool };
+
+function createRegistry() {
+  const extra = shardConfig(process.env.DATABASE_URL, process.env.MORI_SHARD_URLS);
+  return {
+    scope: new AsyncLocalStorage<Shard>(),
+    shards: [
+      { id: "primary", pool: createPool(process.env.DATABASE_URL) },
+      ...extra.map(({ id, url }) => ({ id, pool: createPool(url) })),
+    ],
+  };
+}
+
+// Share the scope with lazy-loaded server modules and development reloads.
+const globalDb = globalThis as unknown as { moriRegistry?: ReturnType<typeof createRegistry> };
+const { shards, scope } = globalDb.moriRegistry ??= createRegistry();
+export { shards };
+export const pool = shards[0].pool;
+export const currentShard = () => scope.getStore() ?? shards[0];
+export const currentPool = () => currentShard().pool;
+export function onShard<T>(shard: Shard, work: () => T): T {
+  return scope.run(shard, work);
+}
+export async function closePools() {
+  await Promise.all(shards.map(shard => shard.pool.end()));
+}
+
 export type DB = Pick<PoolClient, "query">;
 export async function transaction<T>(
   fn: (db: PoolClient) => Promise<T>,
   userId?: string,
 ): Promise<T> {
-  const db = await pool.connect();
+  const db = await currentPool().connect();
+  let discard = false;
   try {
     await db.query("begin");
     if (userId) {
@@ -57,11 +85,11 @@ export async function transaction<T>(
     try {
       await db.query("rollback");
     } catch {
-      /* The connection is gone; release still runs below. */
+      discard = true;
     }
     throw error;
   } finally {
-    db.release();
+    db.release(discard);
   }
 }
 export async function audit(

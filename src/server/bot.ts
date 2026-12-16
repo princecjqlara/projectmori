@@ -7,7 +7,7 @@ import {
 } from "@/lib/domain";
 import type { Contact, Tenant } from "@/lib/types";
 import { validateIntakeAnswer, isOptOutMessage } from "@/lib/intake";
-import { pool, audit, type DB } from "./db";
+import { currentPool, audit, type DB } from "./db";
 import { decide, chosen, yes, isJevConfigured } from "./jev";
 import { answerKnowledge } from "./knowledge";
 import { sendMessage } from "./facebook";
@@ -64,7 +64,7 @@ export async function botReply(
   inbound: string,
   firstMessage: boolean,
 ) {
-  const db = pool;
+  const db = currentPool();
   const stop = isOptOutMessage(inbound);
   if (stop) {
     await db.query(

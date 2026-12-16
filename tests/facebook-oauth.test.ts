@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { query, transaction, audit, withTenant, graph, graphPages } = vi.hoisted(() => ({
   query: vi.fn(), transaction: vi.fn(), audit: vi.fn(), withTenant: vi.fn(), graph: vi.fn(), graphPages: vi.fn(),
 }));
-vi.mock("../src/server/db", () => ({ pool: { query }, transaction, audit }));
+vi.mock("../src/server/db", () => ({ pool: { query }, transaction, audit, onShard: (_: unknown, run: () => unknown) => run() }));
+vi.mock("../src/server/workspace-shards", () => ({
+  workspaceShard: async () => ({ pool: { query } }),
+  withPageClaim: (_: string, run: () => unknown) => run(),
+  checkWritable: vi.fn(),
+}));
 vi.mock("../src/server/auth", async importOriginal => ({ ...await importOriginal<object>(), withTenant }));
 vi.mock("../src/server/facebook", async importOriginal => ({ ...await importOriginal<object>(), graph, graphPages }));
 

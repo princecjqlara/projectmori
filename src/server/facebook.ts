@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { decrypt } from "./crypto";
-import { pool, type DB } from "./db";
+import { currentPool, type DB } from "./db";
+import { contactStore } from "./contact-store";
 import { HttpError } from "./auth";
 import { messagePermission } from "@/lib/domain";
 import type { Contact } from "@/lib/types";
@@ -77,12 +78,8 @@ export async function sendMessage(
   media?: { url: string; type: string },
   handoffNotice = false,
 ) {
-  const current = (
-    await pool.query<Contact>(
-      "select * from mori_contacts where tenant_id=$1 and id=$2",
-      [tenantId, contact.id],
-    )
-  ).rows[0];
+  const pool = currentPool();
+  const current = await contactStore(db, tenantId, contact.id).read();
   if (!current) throw new HttpError(404, "Contact not found.");
   // Read consent and messaging timestamps again immediately before every external send.
   contact = current;
@@ -152,17 +149,18 @@ export async function sendMessage(
       "POST",
     );
     await pool.query(
-      "update mori_messages set status='sent',external_id=$1 where id=$2 and tenant_id=$3",
-      [result.message_id, pending[0].id, tenantId],
+      "update mori_messages set status='sent',external_id=$1 where id=$2 and tenant_id=$3 and contact_id=$4",
+      [result.message_id, pending[0].id, tenantId, contact.id],
     );
     return result;
   } catch (error) {
     await pool.query(
-      "update mori_messages set status=$3 where id=$1 and tenant_id=$2",
+      "update mori_messages set status=$3 where id=$1 and tenant_id=$2 and contact_id=$4",
       [
         pending[0].id,
         tenantId,
         error instanceof HttpError ? "failed" : "needs_review",
+        contact.id,
       ],
     );
     if (!(error instanceof HttpError))

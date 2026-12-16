@@ -1,7 +1,7 @@
 import { DateTime } from "luxon";
 import { graph, graphPages } from "./facebook";
 import { decrypt } from "./crypto";
-import { pool, transaction, audit } from "./db";
+import { currentPool, transaction, audit } from "./db";
 import { evaluateAd, moneyMinor } from "@/lib/domain";
 import type { Tenant, Ad, Contact, Order, AdSpend } from "@/lib/types";
 type Account = {
@@ -25,6 +25,7 @@ type Insight = {
   clicks?: string;
 };
 export async function syncAds(tenant: Tenant, actorId: string | null) {
+  const pool = currentPool();
   const { rows: accounts } = await pool.query<Account>(
     "select id,token_encrypted,currency,timezone from mori_resources where tenant_id=$1 and type='ad_account' and status='connected'",
     [tenant.id],
@@ -117,6 +118,7 @@ export async function syncAds(tenant: Tenant, actorId: string | null) {
   return { ads: adCount, days, warnings };
 }
 export async function optimizeAds(tenant: Tenant) {
+  const pool = currentPool();
   if (!tenant.automation_enabled) return 0;
   const { rows: ads } = await pool.query<Ad>(
     "select * from mori_ads where tenant_id=$1 and automation_enabled=true and status='ACTIVE'",

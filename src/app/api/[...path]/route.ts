@@ -11,7 +11,9 @@ import {
   adminSupabase,
   type Context,
 } from "@/server/auth";
-import { pool, transaction, audit } from "@/server/db";
+import { createWorkspace, listWorkspaces, recordIdentity, workspaceShard } from "@/server/workspace-shards";
+import { pool, currentPool, onShard, transaction, audit } from "@/server/db";
+import { contactStore } from "@/server/contact-store";
 import { DEFAULT_FIELDS, DEFAULT_FOLLOWUPS, moneyMinor } from "@/lib/domain";
 import { extractKnowledge, embed, answerKnowledge } from "@/server/knowledge";
 import { sendMessage } from "@/server/facebook";
@@ -40,14 +42,11 @@ function validMedia(url: string) {
       "Upload the attachment to your Cloudinary library first.",
     );
 }
-async function contactFor(ctx: Context, id: string): Promise<Contact> {
-  const { rows } = await ctx.db.query(
-    "select * from mori_contacts where tenant_id=$1 and id=$2",
-    [ctx.tenant.id, uuid.parse(id)],
-  );
-  if (!rows[0])
+async function contactFor(ctx: Context, id: string, lock = false): Promise<Contact> {
+  const contact = await contactStore(ctx.db, ctx.tenant.id, id).read(lock);
+  if (!contact)
     throw new HttpError(404, "Contact not found or not assigned to you.");
-  return rows[0];
+  return contact;
 }
 async function snapshot(ctx: Context) {
   const t = ctx.tenant.id;
@@ -97,28 +96,42 @@ async function snapshot(ctx: Context) {
   };
 }
 
-// Change-log endpoints let the browser refresh deltas instead of the full snapshot.
-// The migration denies browser roles direct access to mori_sync_*; like planTouchpoints,
-// these read via the service pool only after withTenant verified membership and RLS
-// confirmed the snapshot data itself.
-async function syncCursor(tenantId: string) {
-  return (await pool.query(
-    "select coalesce(max(sequence),0) as sequence from mori_sync_changes where tenant_id=$1",
-    [tenantId],
-  )).rows[0].sequence as number;
+// Sync metadata is private. Keep these statements on the transaction connection
+// so the contact write and replay record commit or roll back together.
+async function syncMetadata(ctx: Context, sql: string, args: unknown[]) {
+  await ctx.db.query("reset role");
+  const result = await ctx.db.query(sql, args);
+  await ctx.db.query("set local role authenticated");
+  return result.rows;
 }
+
 async function syncBootstrap(ctx: Context) {
-  const full = await snapshot(ctx);
-  return { ...full, sync: { cursor: await syncCursor(ctx.tenant.id), mode: "bootstrap" } };
+  const cursor = ctx.role === "member" ? 0 : (await syncMetadata(ctx,
+    "select coalesce(max(sequence),0) as cursor from mori_sync_changes where tenant_id=$1",
+    [ctx.tenant.id],
+  ))[0].cursor;
+  return { ...await snapshot(ctx), sync: { cursor, mode: "bootstrap" } };
 }
+
 async function syncChanges(ctx: Context, since: number) {
-  const { rows: changes } = await pool.query(
-    "select sequence,entity_type,entity_id,operation,payload,occurred_at from mori_sync_changes where tenant_id=$1 and sequence>$2 order by sequence limit 500",
+  // Assignments can change independently of this log. Members need a fresh RLS snapshot.
+  const reset = { changes: [], cursor: 0, more: false, reset_required: true };
+  if (ctx.role === "member") return reset;
+  const rows = await syncMetadata(ctx,
+    `select sequence,entity_type,entity_id,operation,occurred_at,
+       case when operation='delete' then null
+            when entity_type='resource' then jsonb_build_object(
+              'id',entity_id,'name',payload->'name','type',payload->'type',
+              'status',payload->'status','currency',payload->'currency','timezone',payload->'timezone')
+            else payload end as payload
+     from mori_sync_changes where tenant_id=$1 and sequence >= $2
+     order by sequence limit 502`,
     [ctx.tenant.id, since],
   );
-  const cursor = await syncCursor(ctx.tenant.id);
-  // When the batch is full the client must keep paging; rows are never deleted by the browser.
-  return { changes, cursor, more: changes.length === 500, reset_required: false };
+  // A missing cursor may have aged out of the retention window.
+  if (since && rows.shift()?.sequence !== since) return reset;
+  const changes = rows.slice(0, 500);
+  return { changes, cursor: changes.at(-1)?.sequence ?? since, more: rows.length > 500, reset_required: false };
 }
 type MutationEnvelope = {
   clientMutationId: string;
@@ -177,7 +190,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
       continue;
     }
     const prior = (
-      await pool.query(
+      await currentPool().query(
         "select status,response from mori_sync_idempotency where tenant_id=$1 and idempotency_key=$2",
         [ctx.tenant.id, key],
       )
@@ -189,7 +202,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
     }
     try {
       const row = await applySyncMutation(ctx, envelope);
-      await pool.query(
+      await currentPool().query(
         `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
          values ($1,$2,$3,'completed',$4, now()+interval '7 days')
          on conflict (tenant_id,idempotency_key) do update set status='completed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
@@ -203,7 +216,7 @@ async function syncMutations(ctx: Context, envelopes: MutationEnvelope[]) {
           : error instanceof z.ZodError
             ? error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
             : "The queued change could not be applied.";
-      await pool.query(
+      await currentPool().query(
         `insert into mori_sync_idempotency (tenant_id,idempotency_key,operation,status,response,expires_at)
          values ($1,$2,$3,'failed',$4, now()+interval '7 days')
          on conflict (tenant_id,idempotency_key) do update set status='failed',response=$4,updated_at=now(),expires_at=now()+interval '7 days'`,
@@ -224,16 +237,7 @@ export async function GET(request: Request, context: RouteContext) {
   return api(async () => {
     if (path[0] === "workspaces") {
       const user = await getUser(request);
-      return transaction(
-        async (db) =>
-          (
-            await db.query(
-              "select t.id,t.name,m.role from mori_tenants t join mori_memberships m on m.tenant_id=t.id where m.user_id=$1 order by t.created_at",
-              [user.id],
-            )
-          ).rows,
-        user.id,
-      );
+      return listWorkspaces(user.id);
     }
     if (path[0] === "snapshot") return withTenant(request, snapshot);
     if (path[0] === "sync" && path[1] === "bootstrap")
@@ -279,7 +283,7 @@ export async function POST(request: Request, context: RouteContext) {
       const body = z
         .object({ name: z.string().trim().min(2).max(100) })
         .parse(await request.json());
-      return transaction(async (db) => {
+      return createWorkspace(user.id, async (db) => {
         const id = randomUUID();
         await db.query(
           "insert into mori_tenants (id,name,intake_fields,followup_templates) values ($1,$2,$3,$4)",
@@ -479,7 +483,7 @@ export async function POST(request: Request, context: RouteContext) {
           .parse(await request.json());
         const contact = await contactFor(ctx, contact_id);
         // Planning uses the service connection only after RLS verified this contact.
-        await planTouchpoints(pool, ctx.tenant, contact);
+        await planTouchpoints(currentPool(), ctx.tenant, contact);
         return { ok: true };
       });
     if (path[0] === "members") return createMember(request);
@@ -904,7 +908,7 @@ async function updateMember(request: Request, userId: string) {
       assignments: z.array(z.string().max(100)).max(100),
     })
     .parse(await request.json());
-  return transaction(async (db) => {
+  return onShard(await workspaceShard(info.tenant.id), () => transaction(async (db) => {
     const { rows } = await db.query(
       "select * from mori_memberships where tenant_id=$1 and user_id=$2 for update",
       [info.tenant.id, userId],
@@ -923,7 +927,7 @@ async function updateMember(request: Request, userId: string) {
       { ...body, name: rows[0].name, email: rows[0].email },
       db,
     );
-  });
+  }));
 }
 async function saveMember(
   tenantId: string,
@@ -975,6 +979,7 @@ async function saveMember(
           "One of the assigned resources does not belong to this workspace.",
         );
     }
+    await recordIdentity(db, userId);
     await db.query(
       "insert into mori_memberships (tenant_id,user_id,role,name,email) values ($1,$2,$3,$4,$5) on conflict (tenant_id,user_id) do update set role=excluded.role,name=excluded.name",
       [tenantId, userId, body.role, body.name, body.email],
@@ -994,5 +999,5 @@ async function saveMember(
     });
     return { ok: true };
   };
-  return existingDb ? run(existingDb) : transaction(run);
+  return existingDb ? run(existingDb) : onShard(await workspaceShard(tenantId), () => transaction(run));
 }
