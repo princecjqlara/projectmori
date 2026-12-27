@@ -1,5 +1,5 @@
 // Full feature sweep against the live dev server: every UI-backed endpoint.
-import { cleanupQa, qaAuth, qaUser } from "./qa-support";
+import { cleanupQa, qaAuth, qaUser, qaEmployee } from "./qa-support";
 async function main() {
   let tenantId: string | undefined;
   let userId: string | undefined;
@@ -10,6 +10,7 @@ async function main() {
   try {
     const account = await qaUser("Mori Sweep");
     userId = account.id;
+    await qaEmployee(account);
     const { data: signed, error: sErr } = await qaAuth().auth.signInWithPassword(account);
     if (sErr) throw sErr;
     const token = signed.session!.access_token;
@@ -34,8 +35,8 @@ async function main() {
       return r.status;
     };
 
-    const ws = await call("workspaces", "POST", { name: "Sweep Workspace" });
-    check("create workspace", ws.status === 200, JSON.stringify(ws.json).slice(0, 80));
+    const ws = await call("agency", "POST", { action:"create", name: "Sweep Workspace" });
+    check("create client", ws.status === 200, JSON.stringify(ws.json).slice(0, 80));
     tenantId = ws.json.id;
 
     let snap = await call("snapshot");

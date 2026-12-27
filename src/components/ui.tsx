@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type ButtonHTMLAttributes,
 } from "react";
+import Image from "next/image";
 import { X, Inbox, ChevronDown } from "lucide-react";
 import { DateTime } from "luxon";
 export function Button({
@@ -69,15 +70,19 @@ export function StageBadge({ stage }: { stage: string }) {
 }
 export function Avatar({
   name,
+  photo,
   size = "normal",
 }: {
   name: string;
+  photo?: string | null;
   size?: "small" | "normal" | "large";
 }) {
   let n = 0;
   for (const char of name) n += char.charCodeAt(0);
   return (
     <span className={`avatar ${size} avatar-${n % 5}`}>
+      {photo && <Image width={64} height={64} unoptimized className="avatar-photo" key={photo} alt="" src={photo} referrerPolicy="no-referrer"
+        onError={e=>{e.currentTarget.hidden=true;}} />}
       {name
         .split(" ")
         .slice(0, 2)

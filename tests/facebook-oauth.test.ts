@@ -1,18 +1,22 @@
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { query, transaction, audit, withTenant, graph, graphPages } = vi.hoisted(() => ({
-  query: vi.fn(), transaction: vi.fn(), audit: vi.fn(), withTenant: vi.fn(), graph: vi.fn(), graphPages: vi.fn(),
+const { query, transaction, audit, getUser, graph, graphPages } = vi.hoisted(() => ({
+  query: vi.fn(), transaction: vi.fn(), audit: vi.fn(), getUser: vi.fn(), graph: vi.fn(), graphPages: vi.fn(),
+}));
+vi.mock("../src/server/agency-access", () => ({
+  findEmployee: async (id: string) => (await query("employee", [id])).rows[0],
 }));
 vi.mock("../src/server/db", () => ({ pool: { query }, transaction, audit, onShard: (_: unknown, run: () => unknown) => run() }));
 vi.mock("../src/server/workspace-shards", () => ({
   workspaceShard: async () => ({ pool: { query } }),
-  withPageClaim: (_: string, run: () => unknown) => run(),
+  withPageClaim: (_: string, _tenant: string, run: () => unknown) => run(),
   checkWritable: vi.fn(),
 }));
-vi.mock("../src/server/auth", async importOriginal => ({ ...await importOriginal<object>(), withTenant }));
+vi.mock("../src/server/auth", async importOriginal => ({ ...await importOriginal<object>(), getUser }));
 vi.mock("../src/server/facebook", async importOriginal => ({ ...await importOriginal<object>(), graph, graphPages }));
 
+import { POST as assign, PATCH as transfer } from "../src/app/api/facebook/pages/route";
 import { GET } from "../src/app/api/facebook/callback/route";
 import { POST } from "../src/app/api/facebook/connect/route";
 import { decrypt, encrypt } from "../src/server/crypto";
@@ -21,6 +25,8 @@ import { facebookPageFields, facebookPagePermissions } from "../src/server/faceb
 import { facebookConnectionNotice } from "../src/lib/facebook-connection";
 
 const origin = "https://mori.example";
+const orgId = "4d33d87b-5447-4df3-a213-fdd8116b706a";
+const candidateId = "d3ccacaa-2801-4781-88cf-05a6de8f8669";
 const tenantId = "d8b273d4-aa80-4e4b-8c78-d522fd56db59";
 const userId = "f8f2d103-21f6-4ffd-833b-71f1f0d8a324";
 const nonce = "a".repeat(48);
@@ -35,12 +41,18 @@ let log: ReturnType<typeof vi.spyOn>;
 function callback(options: { state?: string; cookie?: string | null; params?: Record<string, string>; exp?: number } = {}) {
   const url = new URL("/api/facebook/callback", origin);
   url.search = new URLSearchParams({
-    state: options.state ?? encrypt(JSON.stringify({ tenantId, userId, nonce, exp: options.exp ?? Date.now() + 600000 })),
+    state: options.state ?? encrypt(JSON.stringify({ tenantId, userId, orgId, nonce, exp: options.exp ?? Date.now() + 600000 })),
     code: "private-authorization-code", ...options.params,
   }).toString();
   return new NextRequest(url, { headers: options.cookie === null ? {} : { Cookie: `mori_oauth_nonce=${options.cookie ?? nonce}` } });
 }
 function result(response: Response) { return new URL(response.headers.get("location")!).searchParams; }
+function assignPage() {
+  return assign(new Request(origin + "/api/facebook/pages", {
+    method: "POST", headers: { "x-tenant-id": tenantId }, body: JSON.stringify({ candidateId }),
+  }));
+}
+function candidates() { return query.mock.calls.filter(([sql]) => sql.startsWith("insert into mori_private.facebook_candidates")); }
 function inserts() { return query.mock.calls.filter(([sql]) => sql.startsWith("insert into mori_resources")); }
 
 beforeEach(() => {
@@ -52,11 +64,18 @@ beforeEach(() => {
   vi.stubEnv("TOKEN_ENCRYPTION_KEY", "ab".repeat(32));
   permissions = [...facebookPagePermissions, "ads_read", "ads_management"].map(permission => ({ permission, status: "granted" }));
   pages = [{ ...page }]; accounts = [{ ...account }];
-  query.mockImplementation(async (sql: string) => sql.startsWith("select role")
-    ? { rows: [{ role: "admin" }], rowCount: 1 } : { rows: [], rowCount: 0 });
+  query.mockImplementation(async (sql: string) => {
+    if (sql === "employee") return { rows: [{ role: "member", user_id: userId, org_id: orgId }] };
+    if (sql.includes("from mori_memberships")) return { rows: [{ role: "member" }], rowCount: 1 };
+    if (sql.includes("from mori_private.clients")) return { rows: [{}], rowCount: 1 };
+    if (sql.includes("from mori_private.facebook_candidates")) return { rows: [{
+      id: candidateId, kind: "page", facebook_id: page.id, name: page.name, token_encrypted: encrypt(page.access_token),
+    }], rowCount: 1 };
+    return { rows: [], rowCount: 0 };
+  });
   transaction.mockImplementation(async fn => fn({ query }));
   audit.mockResolvedValue(undefined);
-  withTenant.mockImplementation(async (_request, fn) => fn({ tenant: { id: tenantId }, userId }));
+  getUser.mockResolvedValue({ id: userId });
   graph.mockResolvedValue({ success: true });
   graphPages.mockImplementation(async (path: string) => {
     if (path === "me/permissions") return permissions;
@@ -76,7 +95,7 @@ afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(
 describe("Facebook connection setup", () => {
   it("normalizes the callback, retries declined permissions, and binds encrypted state to a secure cookie", async () => {
     vi.stubEnv("APP_URL", `${origin}/`);
-    const response = await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST" }));
+    const response = await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST", headers: { "x-tenant-id": tenantId } }));
     expect(response.status).toBe(200);
     const url = new URL((await response.json()).url);
     expect(url.searchParams.get("redirect_uri")).toBe(`${origin}/api/facebook/callback`);
@@ -90,11 +109,11 @@ describe("Facebook connection setup", () => {
     expect(response.headers.get("set-cookie")).toContain("Path=/api/facebook/callback");
     expect(response.headers.get("set-cookie")).toContain("HttpOnly");
     expect(response.headers.get("set-cookie")).toContain("Secure");
-    expect(withTenant.mock.calls[0][2]).toEqual(["head", "admin"]);
+    expect(state.orgId).toBe(orgId);
   });
   it("supports a Business Login User access token configuration", async () => {
     vi.stubEnv("FACEBOOK_CONFIG_ID", "6789");
-    const response = await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST" }));
+    const response = await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST", headers: { "x-tenant-id": tenantId } }));
     const url = new URL((await response.json()).url);
     expect(url.searchParams.get("config_id")).toBe("6789");
     expect(url.searchParams.has("scope")).toBe(false);
@@ -108,24 +127,34 @@ describe("Facebook connection setup", () => {
   });
   it.each(["APP_URL", "FACEBOOK_APP_ID", "FACEBOOK_APP_SECRET", "TOKEN_ENCRYPTION_KEY"])("fails early for missing %s", async key => {
     vi.stubEnv(key, "");
-    expect((await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST" }))).status).toBe(503);
+    expect((await POST(new Request(`${origin}/api/facebook/connect`, { method: "POST", headers: { "x-tenant-id": tenantId } }))).status).toBe(503);
   });
 });
 
 describe("Facebook Page callback", () => {
-  it("connects verified Pages and ads with encrypted tokens and clears the exact nonce cookie path", async () => {
+  it("stages encrypted credentials without assigning Pages, replacing tokens or subscribing", async () => {
     const response = await GET(callback());
-    expect(result(response).get("facebook")).toBe("connected");
-    expect(inserts()).toHaveLength(2);
-    expect(decrypt(inserts()[0][1][3])).toBe(page.access_token);
-    expect(decrypt(inserts()[1][1][5])).toBe("private-long-token");
-    expect(graphPages).toHaveBeenCalledWith(`${page.id}/subscribed_apps`, page.access_token, { fields: "id,subscribed_fields" });
-    expect(audit).toHaveBeenCalledWith(expect.anything(), tenantId, userId, "facebook.connected", { pages: 1, ad_accounts: 1, issues: [] });
+    expect(result(response).get("facebook")).toBe("discovered");
+    expect(inserts()).toHaveLength(0);
+    expect(candidates()).toHaveLength(2);
+    expect(decrypt(candidates()[0][1][5])).toBe(page.access_token);
+    expect(decrypt(candidates()[1][1][5])).toBe("private-long-token");
+    expect(candidates()[0][1].slice(0,4)).toEqual([orgId,userId,page.id,"page"]);
+    expect(graph).not.toHaveBeenCalled();
+    expect(audit).toHaveBeenCalledWith(expect.anything(),tenantId,userId,"facebook.discovered",{pages:1,ad_accounts:1,issues:[]});
     expect(response.headers.get("set-cookie")).toContain("Path=/api/facebook/callback");
     expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(response.headers.get("cache-control")).toBe("no-store");
   });
-  it("keeps a verified Page connected when ad discovery fails", async () => {
+  it("only subscribes and assigns the selected Page, with an encrypted token", async () => {
+    expect((await assignPage()).status).toBe(200);
+    expect(inserts()).toHaveLength(1);
+    expect(inserts()[0][1].slice(0,3)).toEqual([tenantId,page.id,"page"]);
+    expect(decrypt(inserts()[0][1][4])).toBe(page.access_token);
+    expect(graphPages).toHaveBeenCalledWith(page.id+"/subscribed_apps", page.access_token, { fields: "id,subscribed_fields" });
+    expect(query.mock.calls.some(([sql]) => sql.startsWith("insert into mori_assignments"))).toBe(true);
+  });
+  it("keeps a Page available when ad discovery fails", async () => {
     const normal = graphPages.getMockImplementation()!;
     graphPages.mockImplementation(async (...args) => {
       if (args[0] === "me/adaccounts") throw new FacebookGraphError(403, { code: 200 });
@@ -134,49 +163,51 @@ describe("Facebook Page callback", () => {
     const params = result(await GET(callback()));
     expect(params.get("facebook")).toBe("partial");
     expect(params.get("facebook_issues")).toBe("ad_accounts");
-    expect(inserts()).toHaveLength(1);
-    expect(audit).toHaveBeenCalledWith(expect.anything(), tenantId, userId, "facebook.page_connected", { page_id: page.id });
+    expect(candidates()).toHaveLength(1);
+    expect(inserts()).toHaveLength(0);
   });
-  it("connects Pages even when ads permissions were declined", async () => {
-    permissions = permissions.filter(p => !p.permission.startsWith("ads_"));
-    const params = result(await GET(callback()));
-    expect(params.get("facebook")).toBe("partial");
-    expect(params.get("facebook_issues")).toBe("ad_accounts");
-    expect(graphPages.mock.calls.some(([path]) => path === "me/adaccounts")).toBe(false);
-    expect(inserts()).toHaveLength(1);
+  it("still allows discovery before a client is selected", async () => {
+    const response = await POST(new Request(origin+"/api/facebook/connect", { method:"POST" }));
+    const url = new URL((await response.json()).url);
+    const state = JSON.parse(decrypt(url.searchParams.get("state")!));
+    expect(state.tenantId).toBeNull();
+    expect(result(await GET(callback({state:url.searchParams.get("state")!,cookie:state.nonce}))).get("facebook")).toBe("discovered");
+    expect(audit).not.toHaveBeenCalled();
   });
-  it("retains the first Page when a later Page subscription fails", async () => {
-    pages.push({ ...page, id: "page-two" });
-    graph.mockImplementation(async (path: string) => {
-      if (path === "page-two/subscribed_apps") throw new FacebookGraphError(403, { code: 200 });
-      return { success: true };
-    });
-    const params = result(await GET(callback()));
-    expect(params.get("facebook")).toBe("partial");
-    expect(params.get("facebook_issues")).toBe("page_subscription");
-    expect(inserts().map(([, values]) => values[1])).toEqual([page.id, account.id]);
-    expect(transaction.mock.results).toHaveLength(3);
-    await expect(transaction.mock.results[0].value).resolves.toBeUndefined();
-    await expect(transaction.mock.results[1].value).rejects.toBeInstanceOf(FacebookGraphError);
+  it("prevents clients without employee access from connecting or assigning", async () => {
+    query.mockResolvedValue({ rows: [], rowCount: 0 });
+    expect((await POST(new Request(origin+"/api/facebook/connect", { method:"POST" }))).status).toBe(403);
+    expect((await assignPage()).status).toBe(403);
+    expect(graph).not.toHaveBeenCalled();
   });
-  it("retains a verified Page when ad-account storage fails", async () => {
+  it("only lets the Head initiate a Page transfer", async () => {
+    const response = await transfer(new Request(origin+"/api/facebook/pages", {
+      method:"PATCH", headers:{"x-tenant-id":tenantId}, body:JSON.stringify({pageId:page.id, destination:orgId}),
+    }));
+    expect(response.status).toBe(403);
+    expect(graph).not.toHaveBeenCalled();
+    expect(query.mock.calls.some(([sql])=>sql.startsWith("update"))).toBe(false);
+  });
+  it("re-checks employee permission after discovery", async () => {
     const normal = query.getMockImplementation()!;
-    query.mockImplementation(async (...args) => {
-      if (args[0].includes("'ad_account'")) throw Object.assign(new Error("private storage details"), { code: "ECONNRESET" });
-      return normal(...args);
-    });
-    const params = result(await GET(callback()));
-    expect(params.get("facebook")).toBe("partial");
-    expect(params.get("facebook_issues")).toBe("ad_accounts");
-    await expect(transaction.mock.results[0].value).resolves.toBeUndefined();
-    expect(audit).toHaveBeenCalledWith(expect.anything(), tenantId, userId, "facebook.partial", { pages: 1, ad_accounts: 0, issues: ["ad_accounts"] });
+    let registrations=0;
+    query.mockImplementation(async (...args) => args[0] === "employee" && ++registrations===2
+      ? { rows: [] } : normal(...args));
+    expect(result(await GET(callback())).get("facebook_issues")).toBe("administrator");
+    expect(candidates()).toHaveLength(0);
   });
-  it("does not roll back saved connections when the summary audit is unavailable", async () => {
-    audit.mockImplementation(async (_db, _tenant, _user, action) => {
-      if (action === "facebook.connected") throw new Error("private audit details");
-    });
-    expect(result(await GET(callback())).get("facebook")).toBe("connected");
-    expect(inserts()).toHaveLength(2);
+  it("cannot recover a hidden Page through the reconnect endpoint", async () => {
+    const normal = query.getMockImplementation()!;
+    query.mockImplementation(async (...args) => args[0].includes("from mori_resources where tenant_id=")
+      ? { rows: [{type:"page"}], rowCount: 1 } : normal(...args));
+    expect((await assignPage()).status).toBe(403);
+    expect(inserts()).toHaveLength(0);
+    expect(graph).not.toHaveBeenCalled();
+  });
+  it("does not roll back discovery when the summary audit is unavailable", async () => {
+    audit.mockRejectedValue(new Error("private audit details"));
+    expect(result(await GET(callback())).get("facebook")).toBe("discovered");
+    expect(candidates()).toHaveLength(2);
     expect(JSON.stringify(log.mock.calls)).not.toContain("private audit details");
   });
   it("does not report success when Facebook returns no Pages or ad accounts", async () => {
@@ -192,32 +223,19 @@ describe("Facebook Page callback", () => {
     expect(params.get("facebook")).toBe("partial");
     expect(params.get("facebook_issues")).toBe("permissions");
     expect(graph).not.toHaveBeenCalled();
-    expect(inserts()).toHaveLength(1);
-    expect(inserts()[0][0]).toContain("'ad_account'");
+    expect(candidates()).toHaveLength(1);
+    expect(candidates()[0][1][3]).toBe("ad_account");
   });
-  it("does not subscribe a foreign workspace's Page and still connects another Page", async () => {
-    pages.push({ ...page, id: "page-two" });
-    const normal = query.getMockImplementation()!;
-    query.mockImplementation(async (...args) => args[0].includes("tenant_id<>$2") && args[1][0] === page.id
-      ? { rows: [{ tenant_id: "other" }], rowCount: 1 } : normal(...args));
-    const params = result(await GET(callback()));
-    expect(params.get("facebook")).toBe("partial");
-    expect(params.get("facebook_issues")).toBe("page_conflict");
-    expect(graph.mock.calls.map(([path]) => path)).toEqual(["page-two/subscribed_apps"]);
-    expect(inserts().map(([, values]) => values[1])).toEqual(["page-two", account.id]);
-  });
-  it.each(["page_subscription", "page_verification", "page_access"])("does not save an unverified Page: %s", async issue => {
+  it("skips Pages without access tokens", async () => {
     accounts = [];
+    pages = [{ ...page, access_token: "" }];
+    expect(result(await GET(callback())).get("facebook_issues")).toBe("page_access");
+    expect(candidates()).toHaveLength(0);
+  });
+  it.each(["page_subscription", "page_verification"])("does not save an unverified Page: %s", async issue => {
     if (issue === "page_subscription") graph.mockResolvedValue({ success: false });
-    if (issue === "page_access") pages = [{ ...page, access_token: "" }];
-    if (issue === "page_verification") {
-      const normal = graphPages.getMockImplementation()!;
-      graphPages.mockImplementation(async (...args) => args[0].endsWith("/subscribed_apps")
-        ? [{ id: "12345", subscribed_fields: ["messages"] }] : normal(...args));
-    }
-    const params = result(await GET(callback()));
-    expect(params.get("facebook")).toBe("failed");
-    expect(params.get("facebook_issues")).toBe(issue);
+    if (issue === "page_verification") graphPages.mockResolvedValue([{ id:"12345", subscribed_fields:["messages"] }]);
+    expect((await assignPage()).status).toBe(502);
     expect(inserts()).toHaveLength(0);
   });
   it.each(["missing_cookie", "wrong_cookie", "expired", "malformed"])("rejects invalid state before exchanging tokens: %s", async kind => {
@@ -263,15 +281,15 @@ describe("Facebook Page callback", () => {
       if (args[0].startsWith("insert into mori_resources")) throw Object.assign(new Error("private database detail"), { code: "23505" });
       return normal(...args);
     });
-    expect(result(await GET(callback())).get("facebook_issues")).toBe("page_conflict");
+    expect((await assignPage()).status).toBe(409);
     expect(JSON.stringify(log.mock.calls)).not.toContain("private database detail");
   });
 });
 
 it("only displays known Facebook issues and gives partial connections an honest explanation", () => {
   const notice = facebookConnectionNotice(new URLSearchParams("facebook=partial&facebook_issues=ad_accounts,untrusted-text,__proto__,ad_accounts"));
-  expect(notice?.message).toContain("Any successfully connected Pages are saved");
+  expect(notice?.message).toContain("Available Pages can still be assigned");
   expect(notice?.message).not.toContain("untrusted-text");
-  expect(notice?.message.match(/Any successfully/g)).toHaveLength(1);
+  expect(notice?.message.match(/Available Pages/g)).toHaveLength(1);
   expect(notice?.tone).toBe("error");
 });

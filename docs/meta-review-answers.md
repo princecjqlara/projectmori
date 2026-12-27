@@ -4,7 +4,7 @@ These drafts describe the current implementation of projectmori. Match them to t
 
 ## What does your app do?
 
-Mori Workspace helps businesses manage Messenger inquiries, customer records, orders and advertising in one workspace. A business administrator authorizes the Facebook Pages and ad accounts the team uses. Team members can reply to inquiries, record sales and compare those sales with ad spend.
+Mori Workspace helps businesses manage Messenger inquiries, customer records, orders and advertising in one workspace. An assigned employee authorizes the Facebook Pages and ad accounts the team uses. Team members can reply to inquiries, record sales and compare those sales with ad spend.
 
 ## Why do you need Advanced Access?
 
@@ -12,9 +12,9 @@ We want businesses outside our development team to connect the Pages and ad acco
 
 ## How can a reviewer test the app?
 
-1. Open [Mori sign-in](https://moriworkspace.vercel.app/sign-in) and sign in with a dedicated review account that has workspace administrator access.
-2. Go to **Settings → Facebook Pages & Ads**. Choose **Connect Facebook** or **Connect or refresh** and authorize the intended test Page and ad account.
-3. Return to Settings and confirm that both assets appear in the list of connected resources.
+1. Open [Mori sign-in](https://moriworkspace.vercel.app/sign-in) and sign in with a dedicated review account that has assigned employee access.
+2. Go to **Facebook Pages**. Choose **Connect Facebook** and authorize the intended test Page and ad account.
+3. Select the review client, assign each intended asset and confirm it appears under assigned assets.
 4. For Messenger, send a message to the test Page from an eligible test profile. Open **Conversations**, select the conversation and reply. Check that the reply arrives in Messenger.
 5. For reporting, open **Ad creatives → Sync from Meta**. Inspect the imported ads and daily performance for a test account whose currency and time zone match the workspace.
 
@@ -26,11 +26,15 @@ Mori lists Pages available to the person connecting Facebook. The business can c
 
 ### pages_read_engagement
 
-Mori checks for this permission before retrieving the identifiers and names of authorized Pages. Administrators use the names in Settings to confirm which Pages are connected.
+Mori checks for this permission before retrieving the identifiers and names of authorized Pages. Employees use the names to confirm which Pages are connected. Authorized employees can also retrieve Page-authored captions to prepare suggested responses for review.
 
 ### pages_manage_metadata
 
 Mori subscribes the selected Page to Messenger events and reads the subscription back to verify it. These notifications let the team receive inquiries, postbacks, referral information and delivery or read events in its workspace.
+
+### Business Asset User Profile Access
+
+When someone messages a connected Page, Mori requests their available name and picture to help the assigned team recognize the conversation. Missing profiles use a distinct fallback label.
 
 ### pages_messaging
 

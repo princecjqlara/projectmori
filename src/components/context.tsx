@@ -5,6 +5,7 @@ export type AppContextValue = {
   data: Snapshot;
   userId: string;
   busy: boolean;
+  request: (path: string, options?: RequestInit) => Promise<any>;
   mutate: (method: string, path: string, body?: unknown) => Promise<any>;
   upload: (path: string, file: File) => Promise<any>;
   notify: (message: string, tone?: "success" | "error") => void;

@@ -16,7 +16,6 @@ import {
   Sparkles,
   CheckCircle2,
   AlertCircle,
-  UsersRound,
   Link2,
   Facebook,
   ChevronDown,
@@ -30,7 +29,6 @@ import {
   Database,
   Cloud,
   Settings2,
-  UserRound,
   ExternalLink,
 } from "lucide-react";
 import { useApp } from "./context";
@@ -42,21 +40,20 @@ import {
   Select,
   Field,
   Modal,
-  Avatar,
   Empty,
   formatMoney,
   formatPercent,
   formatDate,
 } from "./ui";
 import { evaluateAd, aggregateMetrics, indexCohorts } from "@/lib/domain";
-import type { Member, IntakeField } from "@/lib/types";
+import type { IntakeField } from "@/lib/types";
 import { supabase } from "@/lib/supabase";
 import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
 
 export function AdsView() {
   const { data, mutate, busy, notify } = useApp();
   const [filter, setFilter] = useState("all");
-  const admin = data.tenant.role !== "member";
+  const admin = ["head", "admin"].includes(data.tenant.role);
   const today = DateTime.now().setZone(data.tenant.timezone).toISODate()!;
   const month = DateTime.now().setZone(data.tenant.timezone).startOf("month");
   const ads = data.ads.filter((a) => filter === "all" || a.status === filter);
@@ -271,7 +268,7 @@ export function KnowledgeView() {
       reason: string;
     } | null>(null);
   const file = useRef<HTMLInputElement>(null);
-  const admin = data.tenant.role !== "member";
+  const admin = ["head", "admin"].includes(data.tenant.role);
   return (
     <>
       <div className="page-heading">
@@ -608,268 +605,6 @@ function FaqForm({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function TeamView() {
-  const { data } = useApp();
-  const [edit, setEdit] = useState<Member | null | undefined>(undefined);
-  const admin = data.tenant.role !== "member";
-  return (
-    <>
-      <div className="page-heading">
-        <div>
-          <div className="eyebrow">GROW TOGETHER</div>
-          <h1>A good team makes all the difference.</h1>
-          <p>The right people, with the right Pages and ad accounts.</p>
-        </div>
-        <Button
-          variant="primary"
-          disabled={!admin}
-          onClick={() => setEdit(null)}
-        >
-          <Plus size={16} />
-          Add teammate
-        </Button>
-      </div>
-      <div className="role-grid">
-        {[
-          {
-            role: "Head",
-            text: "The full picture. Manage workspaces, administrators, connections, and business settings.",
-            icon: ShieldCheck,
-          },
-          {
-            role: "Admin",
-            text: "Connect accounts, manage members, assign resources, and keep the workspace running.",
-            icon: Settings2,
-          },
-          {
-            role: "Member",
-            text: "Work with assigned Pages and ad accounts. Reporting follows the same access.",
-            icon: UserRound,
-          },
-        ].map((r) => (
-          <div className="role-card panel" key={r.role}>
-            <r.icon size={22} />
-            <h3>{r.role}</h3>
-            <p>{r.text}</p>
-          </div>
-        ))}
-      </div>
-      <section className="panel">
-        <div className="panel-heading">
-          <div>
-            <h2>People in your corner</h2>
-            <p>
-              {data.members.length} teammates in {data.tenant.name}
-            </p>
-          </div>
-        </div>
-        <div className="table-scroll">
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>Teammate</th>
-                <th>Role</th>
-                <th>Assigned Pages</th>
-                <th>Ad accounts</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {data.members.map((member) => (
-                <tr key={member.user_id}>
-                  <td>
-                    <div className="person-cell">
-                      <Avatar name={member.name} />
-                      <span>
-                        <strong>{member.name}</strong>
-                        <small>{member.email}</small>
-                      </span>
-                    </div>
-                  </td>
-                  <td>
-                    <Badge
-                      tone={
-                        member.role === "head"
-                          ? "green"
-                          : member.role === "admin"
-                            ? "blue"
-                            : "neutral"
-                      }
-                    >
-                      {member.role}
-                    </Badge>
-                  </td>
-                  <td>
-                    <div className="tag-list">
-                      {member.role !== "member" ? (
-                        <span className="muted">All workspace Pages</span>
-                      ) : (
-                        data.resources
-                          .filter(
-                            (r) =>
-                              r.type === "page" &&
-                              member.assignments.includes(r.id),
-                          )
-                          .map((r) => <Badge key={r.id}>{r.name}</Badge>)
-                      )}
-                    </div>
-                  </td>
-                  <td>
-                    <div className="tag-list">
-                      {member.role !== "member" ? (
-                        <span className="muted">All workspace ad accounts</span>
-                      ) : (
-                        data.resources
-                          .filter(
-                            (r) =>
-                              r.type === "ad_account" &&
-                              member.assignments.includes(r.id),
-                          )
-                          .map((r) => <Badge key={r.id}>{r.name}</Badge>)
-                      )}
-                    </div>
-                  </td>
-                  <td>
-                    {admin &&
-                      member.role !== "head" &&
-                      (data.tenant.role === "head" ||
-                        member.role === "member") && (
-                        <Button onClick={() => setEdit(member)}>
-                          Manage access
-                        </Button>
-                      )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-      {edit !== undefined && (
-        <MemberForm member={edit} onClose={() => setEdit(undefined)} />
-      )}
-    </>
-  );
-}
-function MemberForm({
-  member,
-  onClose,
-}: {
-  member: Member | null;
-  onClose: () => void;
-}) {
-  const { data, mutate, busy } = useApp();
-  const [name, setName] = useState(member?.name || ""),
-    [email, setEmail] = useState(member?.email || ""),
-    [role, setRole] = useState(member?.role || "member"),
-    [assignments, setAssignments] = useState<string[]>(
-      member?.assignments || [],
-    );
-  return (
-    <Modal
-      title={member ? "A place on the team" : "Bring someone into the picture"}
-      description={
-        member
-          ? "Update their role and the resources they can access."
-          : "Existing users are added directly. New teammates receive a secure invitation email."
-      }
-      onClose={onClose}
-    >
-      <form
-        className="form-stack"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            await mutate(
-              member ? "PATCH" : "POST",
-              member ? `members/${member.user_id}` : "members",
-              member
-                ? { role, assignments }
-                : { name, email, role, assignments },
-            );
-            onClose();
-          } catch {}
-        }}
-      >
-        {!member && (
-          <>
-            <Field label="Full name">
-              <input
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-            </Field>
-            <Field label="Work email">
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-              />
-            </Field>
-          </>
-        )}
-        <Field label="Role">
-          <Select
-            value={role}
-            onChange={(e) => setRole(e.target.value as Member["role"])}
-          >
-            <option value="member">Member</option>
-            {data.tenant.role === "head" && (
-              <option value="admin">Admin</option>
-            )}
-          </Select>
-        </Field>
-        {role === "member" && (
-          <fieldset className="resource-checks">
-            <legend>Assigned Pages & ad accounts</legend>
-            {data.resources.map((r) => (
-              <label key={r.id}>
-                <input
-                  type="checkbox"
-                  checked={assignments.includes(r.id)}
-                  onChange={(e) =>
-                    setAssignments(
-                      e.target.checked
-                        ? [...assignments, r.id]
-                        : assignments.filter((a) => a !== r.id),
-                    )
-                  }
-                />
-                <span>
-                  {r.type === "page" ? (
-                    <Facebook size={16} />
-                  ) : (
-                    <Layers3 size={16} />
-                  )}
-                  <strong>{r.name}</strong>
-                  <small>
-                    {r.type === "page" ? "Facebook Page" : "Ad account"}
-                  </small>
-                </span>
-              </label>
-            ))}
-            {!data.resources.length && (
-              <p className="muted">
-                Connect Facebook first to assign Pages and ad accounts.
-              </p>
-            )}
-          </fieldset>
-        )}
-        <div className="form-actions">
-          <Button type="button" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button variant="primary" disabled={busy}>
-            {member ? "Save access" : "Add teammate"}
-          </Button>
-        </div>
-      </form>
-    </Modal>
-  );
-}
-
 export function SettingsView({ connectionNotice }: { connectionNotice?: FacebookConnectionNotice | null }) {
   const { data, mutate, busy, notify } = useApp();
   const lastConnection = data.audit.find(event => ["facebook.connected", "facebook.partial", "facebook.failed"].includes(event.action));
@@ -879,7 +614,7 @@ export function SettingsView({ connectionNotice }: { connectionNotice?: Facebook
       ? lastConnection.details.issues.filter((issue): issue is string => typeof issue === "string").join(",") : "",
   })) : null;
   const facebookNotice = connectionNotice || savedNotice;
-  const admin = data.tenant.role !== "member";
+  const admin = ["head", "admin"].includes(data.tenant.role);
   const [name, setName] = useState(data.tenant.name),
     [timezone, setTimezone] = useState(data.tenant.timezone),
     [expense, setExpense] = useState(data.tenant.expense_percent),
@@ -1005,7 +740,7 @@ export function SettingsView({ connectionNotice }: { connectionNotice?: Facebook
                     : "Connect your business accounts"}
                 </small>
               </div>
-              <Button disabled={!admin || connecting} onClick={() => void connect()}>
+              <Button disabled={connecting} onClick={() => void connect()}>
                 {connecting ? "Connecting…" : data.resources.length
                   ? "Connect or refresh"
                   : "Connect Facebook"}
@@ -1069,7 +804,7 @@ export function SettingsView({ connectionNotice }: { connectionNotice?: Facebook
           <section className="panel settings-card">
             <div className="panel-heading">
               <div>
-                <h2>Your conversation assistant</h2>
+                <h2>Assistant defaults</h2>
                 <p>
                   Collect required details first, answer from approved
                   knowledge, and hand off when needed.
@@ -1098,23 +833,7 @@ export function SettingsView({ connectionNotice }: { connectionNotice?: Facebook
               />
               <span className="toggle-visual" />
             </label>
-            <label className="toggle-row large">
-              <span>
-                <strong>Enable the assistant</strong>
-                <small>
-                  Replies to new messages and runs eligible scheduled
-                  touchpoints.
-                </small>
-              </span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={data.tenant.bot_enabled}
-                disabled={busy || !admin}
-                onChange={(e) => void save({ bot_enabled: e.target.checked })}
-              />
-              <span className="toggle-visual" />
-            </label>
+            <p className="setting-help">Manage live replies and follow-ups for each Page in Bot Studio. These settings provide defaults for new bots.</p>
             <div className="intake-editor">
               <h3>A step at a time</h3>
               <p className="muted">

@@ -11,23 +11,20 @@ import {
   Layers3,
   BookOpen,
   Settings2,
-  UsersRound,
+  Bot,
+  PanelsTopLeft,
   ChevronsUpDown,
   Search,
-  Plus,
-  ChevronDown,
   LogOut,
-  Command,
-  PanelLeftClose,
   Menu,
   CheckCircle2,
   AlertCircle,
   X,
   Loader2,
-  ExternalLink,
   Building2,
 } from "lucide-react";
-import type { Snapshot } from "@/lib/types";
+import { roleLabels } from "@/lib/agency";
+import type { Snapshot, Role } from "@/lib/types";
 import { getConnectivity, subscribeConnectivity } from "@/lib/connectivity";
 import { hydrateSnapshot } from "@/lib/sync-engine";
 import { facebookConnectionNotice, type FacebookConnectionNotice } from "@/lib/facebook-connection";
@@ -38,7 +35,9 @@ import { directUploadThreshold, uploadBucket, uploadLimits } from "@/lib/uploads
 import { AppContext } from "./context";
 import { MoriLogo } from "./mori-logo";
 import { Button, IconButton, Avatar, Badge } from "./ui";
-import { BusinessDialog } from "./business-profile";
+import { Agency } from "./agency";
+import { PageManager } from "./page-manager";
+import { BotStudio } from "./bot-studio";
 import { Overview, CalendarView, ReportsView } from "./dashboard";
 import {
   ContactsView,
@@ -49,9 +48,13 @@ import {
   ContactForm,
   OrderForm,
 } from "./crm";
-import { AdsView, KnowledgeView, TeamView, SettingsView } from "./management";
+import { AdsView, KnowledgeView, SettingsView } from "./management";
+
 
 const nav = [
+  { label: "Clients & team", id: "agency", icon: Building2 },
+  { label: "Facebook Pages", id: "pages", icon: PanelsTopLeft },
+  { label: "Bot Studio", id: "studio", icon: Bot },
   { label: "Overview", id: "overview", icon: LayoutDashboard },
   { label: "Performance calendar", id: "calendar", icon: CalendarDays },
   { label: "Conversations", id: "inbox", icon: MessagesSquare },
@@ -61,7 +64,7 @@ const nav = [
   { label: "Ad creatives", id: "ads", icon: Layers3 },
   { label: "Reports & patterns", id: "reports", icon: BookOpen },
   { label: "Knowledge & FAQ", id: "knowledge", icon: BookOpen },
-  { label: "Team & access", id: "team", icon: UsersRound },
+
   { label: "Settings", id: "settings", icon: Settings2 },
 ];
 export default function Workspace() {
@@ -71,14 +74,15 @@ export default function Workspace() {
     [session, setSession] = useState<Session | null>(null),
     [tenantId, setTenantId] = useState(""),
     [workspaces, setWorkspaces] = useState<
-      { id: string; name: string; role: string }[]
+      { id: string; name: string; role: Role }[]
     >([]);
-  const [page, setPage] = useState("overview"),
+  const [page, setPage] = useState("agency"),
     [busy, setBusy] = useState(false),
     [loading, setLoading] = useState(true),
     [error, setError] = useState(""),
     [sidebar, setSidebar] = useState(false);
-  const [createWorkspace, setCreateWorkspace] = useState(false),
+  const [employee, setEmployee] = useState<Role | null>(null),
+    [directoryRevision, setDirectoryRevision] = useState(0),
     [newContact, setNewContact] = useState(false),
     [orderContact, setOrderContact] = useState<string | undefined>(),
     [newOrder, setNewOrder] = useState(false),
@@ -97,11 +101,14 @@ export default function Workspace() {
     activeWorkspace.current = { tenantId, userId: session?.user.id };
   }, [tenantId, session]);
   const connectivity = useSyncExternalStore(subscribeConnectivity, getConnectivity, () => "online");
+  const facebookClient = useRef<string | null>(null);
   const readFacebookNotice = useCallback(() => {
     const clean = new URL(window.location.href);
     const notice = facebookConnectionNotice(clean.searchParams);
     if (!notice) return;
-    setPage("settings");
+    facebookClient.current=clean.searchParams.get("client");
+    clean.searchParams.delete("client");
+    setPage("pages");
     setFacebookNotice(notice);
     notify(notice.message, notice.tone);
     clean.searchParams.delete("facebook");
@@ -120,7 +127,7 @@ export default function Workspace() {
     const applySession = (next: Session | null) => {
       if (!active) return;
       if (activeWorkspace.current.userId !== next?.user.id) {
-        setData(null); setTenantId(""); setContactId(null);
+        setData(null); setTenantId(""); setContactId(null); setWorkspaces([]); setEmployee(null); setPage("agency");
         setNewContact(false); setNewOrder(false); setSearch("");
       }
       if (next) readFacebookNotice();
@@ -172,16 +179,23 @@ export default function Workspace() {
   useEffect(() => {
     if (!session) return;
     let active = true;
-    request("workspaces")
-      .then((list) => {
+    request("workspaces?directory=1")
+      .then(({accounts:list,employee:role}) => {
         if (!active) return;
+        setEmployee(role);
         setWorkspaces(list);
+        const returnedClient=facebookClient.current;
+        facebookClient.current=null;
+        if (tenantId && !list.some((w:{id:string})=>w.id===tenantId)) {
+          setData(null); setContactId(null); setNewContact(false); setNewOrder(false); setSearch("");
+        }
         if (!list.length) {
           setTenantId("");
           setData(null);
-          setCreateWorkspace(true);
+
         } else
           setTenantId((current) =>
+            returnedClient && list.some((w:{id:string})=>w.id===returnedClient) ? returnedClient :
             list.some((w: { id: string }) => w.id === current)
               ? current
               : list[0].id,
@@ -191,12 +205,12 @@ export default function Workspace() {
       .catch((e) => { if (active) setError(e.message); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [session, request]);
+  }, [session, request, directoryRevision, tenantId]);
   const refreshSequence = useRef(0);
   const refreshSnapshot = useCallback(async () => {
     if (!session || !tenantId) return;
     const sequence = ++refreshSequence.current;
-    return hydrateSnapshot({ userId: session.user.id, tenantId, request }).then(result => {
+    return hydrateSnapshot({ requireLiveAccess:true, userId: session.user.id, tenantId, request }).then(result => {
       if (
         sequence !== refreshSequence.current ||
         activeWorkspace.current.userId !== session.user.id ||
@@ -205,13 +219,20 @@ export default function Workspace() {
         return;
       if (result.snapshot) {
         setData(result.snapshot);
-        setError(result.source === "cache" ? "Offline mode: showing the latest cached workspace." : "");
+        setError("");
       } else {
         throw new Error("Cannot load the workspace.");
       }
     }).catch(e => {
       if (sequence === refreshSequence.current && activeWorkspace.current.userId === session.user.id && activeWorkspace.current.tenantId === tenantId) {
         setData(null);
+        if (e?.status === 403 || e?.status === 404) {
+          lastSnapshot.current=null;
+          setWorkspaces([]);
+          setTenantId("");
+          setEmployee(null);
+          setDirectoryRevision(v=>v+1);
+        }
         setError(e instanceof Error ? e.message : "Cannot load the workspace.");
       }
     });
@@ -227,7 +248,7 @@ export default function Workspace() {
       // Pause hidden tabs and avoid synchronizing all clients at once.
       const timer = setInterval(() => {
         if (!document.hidden) void refreshSnapshot();
-      }, 120000 + Math.random() * 30000);
+      }, 30000 + Math.random() * 5000);
       const onVisible = () => {
         if (!document.hidden) void refreshSnapshot();
       };
@@ -303,7 +324,36 @@ export default function Workspace() {
         )
         .slice(0, 6)
     : [];
-  const title = nav.find((n) => n.id === page)?.label || "Overview";
+  function selectClient(id: string) {
+    if (id !== tenantId || !id) {
+      setTenantId(id);
+      setData(null);
+      setContactId(null);
+      setNewContact(false);
+      setNewOrder(false);
+      setSearch("");
+      setLoading(true);
+    } else void refreshSnapshot();
+    setDirectoryRevision(v=>v+1);
+    navigate("agency");
+  }
+  const role = data?.tenant.role ?? workspaces.find(w=>w.id===tenantId)?.role ?? employee;
+  const client = role === "client";
+  const links = nav.filter(item => {
+    if (client) return ["agency", "studio"].includes(item.id);
+    if (item.id === "agency" || item.id === "pages") return !!employee;
+    return !!tenantId;
+  }).map(item=>client && item.id==="agency" ? {...item,label:"My business"} : item);
+  const current = links.find(n=>n.id===page) ?? links[0];
+  const view = current?.id;
+  const title = current?.label || "Account";
+  const agency = <Agency tenantId={tenantId} role={role} request={request} onSelect={selectClient} navigate={navigate} />;
+  const pages = <>
+    {data && <div className="page-heading"><div><span className="eyebrow">Selected client</span><h1>{data.tenant.name}</h1></div>
+      <Button onClick={()=>navigate("agency")}>Clients & team</Button>
+    </div>}
+    <PageManager tenantId={tenantId} request={request} refresh={refresh} />
+  </>;
   if (!authReady || !session) return <div className="auth-loading" role="status"><Loader2 className="spin" /> Checking your session…</div>;
   return (
     <div className="app-shell">
@@ -316,14 +366,14 @@ export default function Workspace() {
         </Link>
         <button
           className="workspace-picker"
-          onClick={() => setCreateWorkspace(true)}
+          onClick={() => navigate("agency")}
         >
           <span className="workspace-icon">
             {(data?.tenant.name || "Mori")[0]}
           </span>
           <span>
             <strong>{data?.tenant.name || "Your workspace"}</strong>
-            <small>{data?.tenant.role || "Business workspace"}</small>
+            <small>{role ? roleLabels[role] : "Mori"}</small>
           </span>
           <ChevronsUpDown size={15} />
         </button>
@@ -332,85 +382,33 @@ export default function Workspace() {
             className="workspace-select"
             aria-label="Switch workspace"
             value={tenantId}
-            onChange={(e) => {
-              setTenantId(e.target.value);
-              setData(null);
-              setContactId(null); setNewContact(false); setNewOrder(false); setSearch(""); setPage("overview");
-            }}
+            onChange={(e) => selectClient(e.target.value)}
           >
             {workspaces.map((w) => (
               <option value={w.id} key={w.id}>
-                {w.name} · {w.role}
+                {w.name} · {roleLabels[w.role]}
               </option>
             ))}
           </select>
         )}
-        <span className="nav-label">WORKSPACE</span>
+        <span className="nav-label">{client ? "CLIENT PORTAL" : "WORKSPACE"}</span>
         <nav>
-          {nav.slice(0, 6).map((n) => (
-            <button
-              key={n.id}
-              aria-label={n.label}
-              className={`nav-item ${page === n.id ? "active" : ""}`}
-              onClick={() => navigate(n.id)}
-            >
-              <n.icon size={18} />
-              <span>{n.label}</span>
-              {n.id === "inbox" &&
-                !!data?.contacts.filter((c) => c.bot_state === "human")
-                  .length && (
-                  <span className="nav-count">
-                    {
-                      data.contacts.filter((c) => c.bot_state === "human")
-                        .length
-                    }
-                  </span>
-                )}
-            </button>
-          ))}
-        </nav>
-        <span className="nav-label">GROWTH & TOOLS</span>
-        <nav>
-          {nav.slice(6, 9).map((n) => (
-            <button
-              key={n.id}
-              aria-label={n.label}
-              className={`nav-item ${page === n.id ? "active" : ""}`}
-              onClick={() => navigate(n.id)}
-            >
-              <n.icon size={18} />
-              <span>{n.label}</span>
+          {links.map(n => (
+            <button key={n.id} aria-label={n.label} aria-current={view===n.id ? "page" : undefined}
+              className={`nav-item ${view===n.id ? "active" : ""}`} onClick={()=>navigate(n.id)}>
+              <n.icon size={18} /><span>{n.label}</span>
+              {n.id==="inbox" && data?.contacts.some(c=>c.bot_state==="human") &&
+                <span className="nav-count">{data.contacts.filter(c=>c.bot_state==="human").length}</span>}
             </button>
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="assistant-note">
-            <span className="assistant-note-icon">✧</span>
-            <strong>A little help. A lot of growth.</strong>
-            <p>Thoughtful automation, with your team always in control.</p>
-            <button onClick={() => navigate("settings")}>
-              Manage your assistant <Settings2 size={13} />
-            </button>
-          </div>
-          <nav>
-            {nav.slice(9).map((n) => (
-              <button
-                key={n.id}
-                aria-label={n.label}
-                className={`nav-item ${page === n.id ? "active" : ""}`}
-                onClick={() => navigate(n.id)}
-              >
-                <n.icon size={18} />
-                <span>{n.label}</span>
-              </button>
-            ))}
-          </nav>
           <button className="user-card" aria-label="Sign out" onClick={async () => {
             setData(null); setTenantId(""); setSession(null);
             await supabase().auth.signOut(); router.replace("/sign-in");
           }}>
             <Avatar name={session?.user.user_metadata.full_name || session?.user.email || "Your account"} size="small" />
-            <span><strong>{session?.user.user_metadata.full_name || session?.user.email?.split("@")[0] || "Your account"}</strong><small>{data?.tenant.role || "Signed in"}</small></span>
+            <span><strong>{session?.user.user_metadata.full_name || session?.user.email?.split("@")[0] || "Your account"}</strong><small>{role ? roleLabels[role] : "Signed in"}</small></span>
             <LogOut size={15} />
           </button>
         </div>
@@ -430,7 +428,7 @@ export default function Workspace() {
             <strong>{title}</strong>
           </div>
           <div className="topbar-actions">
-            <div className="global-search">
+            {!client && !!data && <div className="global-search">
               <Search size={16} />
               <input
                 aria-label="Search contacts"
@@ -468,9 +466,9 @@ export default function Workspace() {
                   )}
                 </div>
               )}
-            </div>
+            </div>}
             <span className="topbar-divider" />
-            <Badge tone={connectivity === "online" ? "green" : "yellow"}>{connectivity === "online" ? "Live workspace" : "Offline cache"}</Badge>
+            <Badge tone={connectivity === "online" ? "green" : "yellow"}>{connectivity === "online" ? "Live workspace" : "Offline"}</Badge>
           </div>
         </header>
         <main className="main-content">
@@ -490,11 +488,12 @@ export default function Workspace() {
           ) : (
             data && (
               <AppContext.Provider
-                key={tenantId}
+                key={JSON.stringify([tenantId,role,data.resources.map(r=>r.id).sort()])}
                 value={{
                   data,
                   userId: session!.user.id,
                   busy,
+                  request,
                   mutate,
                   upload,
                   notify,
@@ -504,31 +503,33 @@ export default function Workspace() {
                   navigate,
                 }}
               >
-                {page === "overview" && (
+                {view === "overview" && (
                   <Overview onAdd={() => setNewContact(true)} />
                 )}
-                {page === "calendar" && <CalendarView />}
-                {page === "reports" && <ReportsView />}
-                {page === "contacts" && (
+                {view === "calendar" && <CalendarView />}
+                {view === "reports" && <ReportsView />}
+                {view === "contacts" && (
                   <ContactsView onAdd={() => setNewContact(true)} />
                 )}
-                {page === "pipeline" && <PipelineView />}
-                {page === "orders" && <OrdersView onAdd={() => openOrder()} />}
-                {page === "inbox" && <InboxView />}
-                {page === "ads" && <AdsView />}
-                {page === "knowledge" && <KnowledgeView />}
-                {page === "team" && <TeamView />}
-                {page === "settings" && <SettingsView connectionNotice={facebookNotice} />}
-                {selected && (
+                {view === "pipeline" && <PipelineView />}
+                {view === "orders" && <OrdersView onAdd={() => openOrder()} />}
+                {view === "inbox" && <InboxView />}
+                {view === "ads" && <AdsView />}
+                {view === "knowledge" && <KnowledgeView />}
+                {view === "agency" && agency}
+                {view === "pages" && pages}
+                {view === "studio" && <BotStudio />}
+                {view === "settings" && <SettingsView connectionNotice={facebookNotice} />}
+                {!client && selected && (
                   <ContactProfile key={selected.id}
                     contact={selected}
                     onClose={() => setContactId(null)}
                   />
                 )}
-                {newContact && (
+                {!client && newContact && (
                   <ContactForm onClose={() => setNewContact(false)} />
                 )}
-                {newOrder && (
+                {!client && newOrder && (
                   <OrderForm
                     contactId={orderContact}
                     onClose={() => setNewOrder(false)}
@@ -537,21 +538,13 @@ export default function Workspace() {
               </AppContext.Provider>
             )
           )}
-          {!data && !tenantId && !loading && !error && (
-            <div className="welcome-empty">
-              <Building2 size={38} />
-              <h1>Your next chapter starts here.</h1>
-              <p>
-                Create a workspace to connect your conversations and customers.
-              </p>
-              <Button
-                variant="primary"
-                onClick={() => setCreateWorkspace(true)}
-              >
-                Create workspace
-              </Button>
-            </div>
-          )}
+          {!data && !tenantId && !loading && !error && (employee
+            ? (view==="pages" ? pages : agency)
+            : <div className="welcome-empty"><Building2 size={38} />
+                <h1>Waiting for an invitation</h1>
+                <p>Ask your Mori team to assign this email to a client account.</p>
+                <Button onClick={()=>setDirectoryRevision(v=>v+1)}>Check access</Button>
+              </div>)}
         </main>
         <footer className="app-footer">
           <span>Made for meaningful connections.</span>
@@ -577,23 +570,6 @@ export default function Workspace() {
             <X size={16} />
           </button>
         </div>
-      )}
-      {createWorkspace && (
-        <BusinessDialog
-          onClose={() => setCreateWorkspace(false)}
-          onSave={async (name, business_profile) => {
-            const result = await request("workspaces", {
-              method: "POST",
-              body: JSON.stringify({ name, business_profile }),
-            });
-            setWorkspaces((current) => [...current, result]);
-            setData(null); setContactId(null); setNewContact(false); setNewOrder(false);
-            setPage("overview"); setSearch("");
-            setTenantId(result.id);
-            setCreateWorkspace(false);
-            notify("Your workspace is ready.");
-          }}
-        />
       )}
     </div>
   );

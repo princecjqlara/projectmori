@@ -1,3 +1,4 @@
+import { contactFirstName } from "@/lib/contact-details";
 import { DateTime } from "luxon";
 import {
   bestContactTimes,
@@ -5,7 +6,9 @@ import {
   DEFAULT_FOLLOWUPS,
   messagePermission,
 } from "@/lib/domain";
-import type { Contact, Tenant } from "@/lib/types";
+import type { Contact } from "@/lib/types";
+import { greeting, type PageTenant } from "@/lib/bot-studio";
+import { pageBot } from "./page-bot";
 import { validateIntakeAnswer, isOptOutMessage } from "@/lib/intake";
 import { currentPool, audit, type DB } from "./db";
 import { decide, chosen, yes, isJevConfigured } from "./jev";
@@ -14,7 +17,7 @@ import { sendMessage } from "./facebook";
 
 export async function planTouchpoints(
   db: DB,
-  tenant: Tenant,
+  tenant: PageTenant,
   contact: Contact,
 ) {
   if (
@@ -23,6 +26,8 @@ export async function planTouchpoints(
     ["stopped", "human"].includes(contact.bot_state)
   )
     return;
+  if (!tenant.studio) tenant = await pageBot(tenant, contact.page_id);
+  if (!tenant.bot_enabled || !tenant.followup_templates.length) return;
   const zone = contact.timezone || tenant.timezone;
   const { rows } = await db.query(
     "select direction,sent_at from mori_messages where tenant_id=$1 and contact_id=$2 and direction='inbound'",
@@ -33,7 +38,7 @@ export async function planTouchpoints(
     zone,
   );
   const now = DateTime.utc();
-  for (let day = 1; day <= 7; day++) {
+  for (let day = 1; day <= tenant.followup_templates.length; day++) {
     const first = new Date(contact.first_inquiry_at).toISOString();
     const scheduled = nextTouchpoint(
       first,
@@ -51,7 +56,7 @@ export async function planTouchpoints(
       continue;
     const template = (
       tenant.followup_templates[day - 1] || DEFAULT_FOLLOWUPS[day - 1]
-    ).replaceAll("{name}", contact.name.split(" ")[0]);
+    ).replaceAll("{name}", contactFirstName(contact));
     await db.query(
       "insert into mori_touchpoints (tenant_id,contact_id,day_number,scheduled_at,template) values ($1,$2,$3,$4,$5) on conflict (tenant_id,contact_id,day_number) do update set scheduled_at=excluded.scheduled_at,template=excluded.template where mori_touchpoints.status='scheduled'",
       [tenant.id, contact.id, day, scheduled, template],
@@ -59,7 +64,7 @@ export async function planTouchpoints(
   }
 }
 export async function botReply(
-  tenant: Tenant,
+  tenant: PageTenant,
   contact: Contact,
   inbound: string,
   firstMessage: boolean,
@@ -158,7 +163,7 @@ export async function botReply(
       db,
       tenant.id,
       contact,
-      "I have passed your conversation to our team. A person will help you from here.",
+      tenant.studio?.handoff || "I have passed your conversation to our team. A person will help you from here.",
       "bot",
       undefined,
       true,
@@ -173,7 +178,7 @@ export async function botReply(
     if (answer) {
       contact.form_answers[missing.key] = answer;
       await db.query(
-        "update mori_contacts set form_answers=$3,name=case when $4='name' then $5 else name end,phone=case when $4='phone' then $5 else phone end,email=case when $4='email' then $5 else email end where tenant_id=$1 and id=$2",
+        "update mori_contacts set form_answers=$3,name=case when $4='name' and name in ('','Messenger contact','Customer','Contact') then $5 else name end,phone=case when $4='phone' and phone is null then $5 else phone end,email=case when $4='email' and email is null then $5 else email end where tenant_id=$1 and id=$2",
         [
           tenant.id,
           contact.id,
@@ -182,12 +187,12 @@ export async function botReply(
           answer,
         ],
       );
-      if (missing.key === "name") contact.name = answer;
+      if (missing.key === "name" && ["","Messenger contact","Customer","Contact"].includes(contact.name)) contact.name = answer;
       missing = fields.find((f) => f.required && !contact.form_answers[f.key]);
     }
   }
   let reply = firstMessage
-    ? "Hi! I’m the automated assistant. I’ll collect a few details so our team can help. You can ask for a human anytime.\n\n"
+    ? tenant.studio ? greeting(tenant.studio) + "\n\n" : "Hi! I’m the automated assistant. I’ll collect a few details so our team can help. You can ask for a human anytime.\n\n"
     : "";
   if (isQuestion && !firstMessage && !missing) {
     const answer = await answerKnowledge(db, tenant.id, inbound, tenant);
@@ -211,7 +216,7 @@ export async function botReply(
         db,
         tenant.id,
         contact,
-        "I’ll ask our team to answer that accurately. A person will continue this conversation.",
+        tenant.studio?.handoff || "I’ll ask our team to answer that accurately. A person will continue this conversation.",
         "bot",
         undefined,
         true,

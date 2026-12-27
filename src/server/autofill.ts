@@ -15,6 +15,7 @@ import {
 } from "./jev";
 import { currentPool, transaction, audit, type DB } from "./db";
 import { contactStore } from "./contact-store";
+import { withUsage } from "./ai-usage";
 
 export type CustomerText = {
   id: string;
@@ -324,7 +325,10 @@ export async function autofillContact(
     tenant.id,
     contact.id,
   );
-  const result = await extractContactDetails(tenant, contact, messages);
+  const result = await withUsage(
+    { tenant: tenant.id, page: contact.page_id, contact: contact.id, purpose: "autofill" },
+    () => extractContactDetails(tenant, contact, messages),
+  );
   if (
     !result.proposals.length &&
     !Object.keys(knownProfileAnswers(tenant, contact)).length

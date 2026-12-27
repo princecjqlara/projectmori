@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { recordUsage } from "./ai-usage";
 export type Question =
   | { type: "noul"; instructions: string; criteria?: unknown }
   | { type: "choice"; instructions: string; criteria: Record<string, string> };
@@ -66,9 +67,11 @@ export async function decide(
     signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) throw new Error(`JEV_HTTP_${response.status}`);
+  const payload = await response.json();
+  await recordUsage(config.provider, config.model, payload);
   const result = z
     .object({ answers: z.record(z.string(), Answer) })
-    .parse(await response.json());
+    .parse(payload);
   for (const [key, question] of Object.entries(questions)) {
     const answer = result.answers[key];
     if (!answer || answer.type !== question.type)

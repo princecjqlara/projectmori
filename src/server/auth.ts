@@ -38,15 +38,15 @@ export async function withTenant<T>(
   const shard = await workspaceShard(tenantId);
   return onShard(shard, () => transaction(async (db) => {
     const { rows } = await db.query(
-      "select t.*,m.role from mori_tenants t join mori_memberships m on m.tenant_id=t.id where t.id=$1 and m.user_id=$2",
+      "select t.*,m.role from mori_tenants t join mori_memberships m on m.tenant_id=t.id where t.id=$1 and m.user_id=$2 and t.archived_at is null",
       [tenantId, user.id],
     );
     if (!rows[0])
       throw new HttpError(403, "You do not have access to this workspace.");
-    if (roles && !roles.includes(rows[0].role))
+    if (!(roles ?? ["head", "admin", "member"]).includes(rows[0].role))
       throw new HttpError(
         403,
-        "This action requires a workspace administrator.",
+        "You do not have permission for this action.",
       );
     if (!["GET", "HEAD", "DELETE"].includes(request.method)) await checkWritable(db);
     return handler({
@@ -58,6 +58,13 @@ export async function withTenant<T>(
   }, user.id, request.method === "GET"));
 }
 export function apiError(error: unknown) {
+  if (error instanceof Error && "code" in error &&
+      ["42P01","42703"].includes(String(error.code)) &&
+      /membership_routes|tenant_routes|archived_at|mori_private\.(employees|page_bots|organizations)/.test(error.message))
+    return NextResponse.json(
+      { error: "Mori needs a database update. Ask your administrator to apply the agency migrations." },
+      { status: 503 },
+    );
   if (error instanceof Error && "code" in error && error.code === "42703" &&
       error.message.includes("business_profile"))
     return NextResponse.json(

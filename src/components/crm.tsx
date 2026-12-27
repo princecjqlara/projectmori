@@ -29,7 +29,7 @@ import {
   X,
   Sparkles,
 } from "lucide-react";
-import type { Contact, Stage, Message } from "@/lib/types";
+import type { Contact, IntakeField, Snapshot, Stage, Message } from "@/lib/types";
 import { priceLabel } from "@/lib/business";
 import {
   bestContactTimes,
@@ -37,6 +37,7 @@ import {
   dayKey,
   messagePermission,
 } from "@/lib/domain";
+import { ContactEditor } from "./contact-editor";
 import { useApp } from "./context";
 import {
   Button,
@@ -52,16 +53,28 @@ import {
   formatDate,
 } from "./ui";
 
+function contactFields(data: Snapshot, contact: Contact): IntakeField[] {
+  const current = contact.page_id
+    ? data.page_fields?.[contact.page_id] ?? []
+    : data.tenant.intake_fields;
+  const previous = Object.keys(contact.form_answers)
+    .filter(key => !current.some(field => field.key === key))
+    .map(key => ({ key, label: key.replaceAll("_", " "), type: "text" as const, required: false }));
+  return [...current, ...previous];
+}
+
 export function ContactsView({ onAdd }: { onAdd: () => void }) {
-  const { data, openContact } = useApp();
+  const { data, openContact, userId, mutate, notify, busy } = useApp();
+  const [ownership,setOwnership]=useState("all");
   const [search, setSearch] = useState(""),
     [stage, setStage] = useState("all"),
     [page, setPage] = useState("all");
   const list = data.contacts.filter(
     (c) =>
+      (ownership==="all" || (ownership==="shared" ? c.shared_with?.includes(userId) : c.assigned_to===userId)) &&
       (stage === "all" || c.stage === stage) &&
       (page === "all" || c.page_id === page) &&
-      `${c.name} ${c.email || ""} ${c.phone || ""}`
+      `${c.name} ${c.email || ""} ${c.phone || ""} ${c.tags?.join(" ") || ""}`
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
@@ -73,6 +86,10 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
           <h1>Every connection, remembered.</h1>
           <p>A little context makes every conversation more personal.</p>
         </div>
+        {data.contacts.some(c=>c.source==="messenger" && c.name.startsWith("Messenger user ·")) &&
+          <Button disabled={busy} onClick={()=>void mutate("POST","contact-tools",{action:"refresh"})
+            .then(({checked,found})=>notify(checked ? "Found "+found+" of "+checked+" eligible profiles. Facebook may limit access." : "No more eligible profiles today."))
+            .catch(()=>{})}>Look up names</Button>}
         <Button variant="primary" onClick={onAdd}>
           <Plus size={16} />
           Add contact
@@ -112,6 +129,9 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
               </option>
             ))}
         </Select>
+        <Select value={ownership} aria-label="Filter by teammate" onChange={e=>setOwnership(e.target.value)}>
+          <option value="all">All teammates</option><option value="mine">Assigned to me</option><option value="shared">Shared with me</option>
+        </Select>
         <span className="muted">{list.length} contacts</span>
       </div>
       <section className="panel">
@@ -141,11 +161,11 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
                   >
                     <td>
                       <div className="person-cell">
-                        <Avatar name={c.name} />
+                        <Avatar name={c.name} photo={c.profile_pic} />
                         <span>
                           <strong>{c.name}</strong>
                           <small>
-                            {c.email || c.phone || "Messenger contact"}
+                            {c.email || c.phone || data.resources.find(r=>r.id===c.page_id)?.name || "No contact details"}
                           </small>
                         </span>
                       </div>
@@ -301,7 +321,7 @@ export function PipelineView() {
                     }
                   >
                     <div className="pipeline-card-top">
-                      <Avatar name={c.name} size="small" />
+                      <Avatar name={c.name} photo={c.profile_pic} size="small" />
                       <button onClick={() => openContact(c.id)}>
                         <strong>{c.name}</strong>
                         <small>
@@ -319,7 +339,7 @@ export function PipelineView() {
                       )}
                       <span>·</span>
                       {Object.keys(c.form_answers).length}/
-                      {data.tenant.intake_fields.length} details
+                      {contactFields(data, c).length} details
                     </div>
                     {c.objections.length > 0 && (
                       <div className="tag-list">
@@ -552,7 +572,7 @@ export function ContactProfile({
   return (
     <Modal title="Contact profile" onClose={onClose} wide>
       <div className="profile-hero">
-        <Avatar name={c.name} size="large" />
+        <Avatar name={c.name} photo={c.profile_pic} size="large" />
         <div>
           <h2>{c.name}</h2>
           <div className="profile-contact-line">
@@ -639,18 +659,19 @@ export function ContactProfile({
         </div>
       </div>
       <div className="tabs">
-        {["overview", "intake", "conversation", "orders"].map((t) => (
+        {["overview", "edit", "intake", "conversation", "orders"].map((t) => (
           <button
             key={t}
             className={tab === t ? "active" : ""}
             onClick={() => setTab(t)}
           >
-            {t === "intake"
+            {t === "edit" ? "Edit & share" : t === "intake"
               ? "Intake answers"
               : t[0].toUpperCase() + t.slice(1)}
           </button>
         ))}
       </div>
+      {tab === "edit" && <ContactEditor contact={c} />}
       {tab === "overview" && (
         <div className="profile-content">
           <div className="profile-main">
@@ -873,7 +894,7 @@ export function ContactProfile({
             existing answers. Required details still missing will be asked in
             the conversation.
           </p>
-          {data.tenant.intake_fields.map((field) => (
+          {contactFields(data, c).map((field) => (
             <Field
               key={field.key}
               label={field.label}
@@ -915,7 +936,7 @@ export function ContactProfile({
                   <details key={key}>
                     <summary>
                       <span>
-                        {data.tenant.intake_fields.find((f) => f.key === key)
+                        {contactFields(data, c).find((f) => f.key === key)
                           ?.label || key.replaceAll("_", " ")}
                       </span>
                       <strong>{fact.value}</strong>
@@ -1050,7 +1071,7 @@ export function ContactForm({ onClose }: { onClose: () => void }) {
         </div>
         <Field label="Facebook Page">
           <Select value={page} onChange={(e) => setPage(e.target.value)}>
-            <option value="">No Page · manual contact</option>
+            {data.tenant.role==="head" && <option value="">No Page · manual contact</option>}
             {data.resources
               .filter((r) => r.type === "page")
               .map((r) => (
@@ -1245,7 +1266,7 @@ export function InboxView() {
                   key={contact.id}
                   onClick={() => setId(contact.id)}
                 >
-                  <Avatar name={contact.name} />
+                  <Avatar name={contact.name} photo={contact.profile_pic} />
                   <span>
                     <strong>
                       {contact.name}
@@ -1276,7 +1297,7 @@ export function InboxView() {
         {c ? (
           <div className="inbox-conversation">
             <div className="conversation-header">
-              <Avatar name={c.name} />
+              <Avatar name={c.name} photo={c.profile_pic} />
               <div>
                 <h3>{c.name}</h3>
                 <span>

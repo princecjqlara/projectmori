@@ -6,26 +6,21 @@ import { randomUUID, createHash } from "node:crypto";
 import assert from "node:assert/strict";
 async function main() {
   const { createClient } = await import("@supabase/supabase-js");
-  const { pool, transaction } = await import("../src/server/db");
+  const { qaEmployee, qaUser, qaDatabase, cleanupQa } = await import("./qa-support");
+  const { pool } = qaDatabase();
   const client = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SECRET_KEY!,
     { auth: { persistSession: false, autoRefreshToken: false } },
   );
-  const email = `mori-qa-${randomUUID()}@example.invalid`,
-    password = `Mori!${randomUUID()}`;
   let userId: string | undefined,
     tenantId: string | undefined,
     uploadedId: string | undefined;
   try {
-    const { data: created, error } = await client.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: { full_name: "Mori QA" },
-    });
-    if (error) throw error;
-    userId = created.user.id;
+    const account = await qaUser("Mori QA");
+    const {email,password}=account;
+    userId=account.id;
+    await qaEmployee(account);
     const signed = await client.auth.signInWithPassword({ email, password });
     if (signed.error) throw signed.error;
     const token = signed.data.session!.access_token;
@@ -54,7 +49,8 @@ async function main() {
       return json;
     }
     assert.deepEqual(await call("workspaces"), []);
-    const workspace = await call("workspaces", "POST", {
+    const workspace = await call("agency", "POST", {
+      action:"create",
       name: "Mori QA ephemeral workspace",
     });
     tenantId = workspace.id;
@@ -199,6 +195,19 @@ async function main() {
       "insert into mori_messages (id,tenant_id,contact_id,direction,sender,text) values ($1,$2,$3,'inbound','contact',$4)",
       [sourceId, tenantId, imported.id, autofillText],
     );
+    // Explicitly enroll the fixture and publish only its synthetic Page.
+    await call("agency","POST",{action:"plan",plan:"QA trial",state:"trial",
+      amount_minor:0,date:new Date().toISOString().slice(0,10),allowance:null,grace_days:0});
+    const draft = await call("studio?page="+pageId);
+    const publication = await call("studio","POST",{action:"publish",page:pageId,
+      revision:draft.revision,config:draft.config});
+    const active = await call("studio","POST",{action:"toggle",page:pageId,
+      revision:publication.revision,enabled:true});
+    assert.equal(active.enabled,true);
+    // Keep the test contacts in human care so neither event can send to Meta.
+    await pool.query(`insert into mori_contacts(tenant_id,page_id,external_id,bot_state,source)
+      values($1,$2,'qa-auto-fill','human','messenger'),($1,$2,'qa-disabled-fill','human','messenger')`,
+      [tenantId,pageId]);
     if (process.argv.includes("--no-credits")) {
       await assert.rejects(call(`contacts/${imported.id}/autofill`, "POST", {}), /503: AI credits exhausted/);
       const unchanged = (await pool.query(
@@ -238,7 +247,8 @@ async function main() {
       assert.equal(automatic.email, "andrea@example.com");
       assert.equal(automatic.form_answers.location, "Quezon City");
     }
-    await call("settings", "PATCH", { autofill_enabled: false });
+    await call("studio","POST",{action:"publish",page:pageId,
+      revision:active.revision,config:{...active.config,autofill:false}});
     await ingestFacebookEvent(pageId, {
       sender: { id: "qa-disabled-fill" },
       timestamp: Date.now() - 1000,
@@ -252,7 +262,6 @@ async function main() {
     ).rows[0];
     assert.equal(disabled.name, "Messenger contact");
     assert.deepEqual(disabled.form_answers, {});
-    await call("settings", "PATCH", { autofill_enabled: true });
     await call("touchpoints/plan", "POST", { contact_id: imported.id });
     snapshot = await call("snapshot");
     assert.equal(
@@ -303,44 +312,7 @@ async function main() {
         process.exitCode = 1;
       }
     }
-    if (tenantId) {
-      try {
-        await transaction(async (db) => {
-          for (const table of [
-            "mori_touchpoints",
-            "mori_messages",
-            "mori_orders",
-            "mori_chunks",
-            "mori_documents",
-            "mori_faqs",
-            "mori_audit",
-            "mori_spend",
-            "mori_ads",
-            "mori_contacts",
-            "mori_assignments",
-            "mori_referrals",
-            "mori_resources",
-            "mori_memberships",
-          ])
-            await db.query(`delete from ${table} where tenant_id=$1`, [
-              tenantId,
-            ]);
-          await db.query("delete from mori_tenants where id=$1", [tenantId]);
-        });
-      } catch {
-        console.error("Test workspace cleanup failed.");
-        process.exitCode = 1;
-      }
-    }
-    if (userId) {
-      const { qaAuth } = await import("./qa-support");
-      const result = await qaAuth().auth.admin.deleteUser(userId);
-      if (result.error) {
-        console.error("Test user cleanup failed.");
-        process.exitCode = 1;
-      }
-    }
-    await pool.end();
+    await cleanupQa(tenantId ? [tenantId] : [],userId ? [userId] : []);
     console.log("Ephemeral test workspace and authentication user removed.");
   }
 }

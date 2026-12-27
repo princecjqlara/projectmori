@@ -211,7 +211,7 @@ export function BusinessSettings() {
         <Store size={20} />
       </div>
       {!!answers?.length && <AnswerList answers={answers} />}
-      {tenant.role !== "member" && <Button onClick={() => setEditing(true)}>
+      {["head", "admin"].includes(tenant.role) && <Button onClick={() => setEditing(true)}>
         {answers?.length ? "Edit business profile" : "Set up business profile"}
       </Button>}
       {editing && <BusinessDialog workspace={tenant} onClose={() => setEditing(false)}

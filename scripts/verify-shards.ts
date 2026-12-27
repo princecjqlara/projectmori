@@ -13,7 +13,10 @@ async function main() {
   delete process.env.DATABASE_URL;
   const { shards, onShard, transaction, currentPool, closePools } = await import("../src/server/db");
   const { createWorkspace, listWorkspaces, workspaceShard, queueWebhook,
-    withPageClaim, measureShard, checkWritable } = await import("../src/server/workspace-shards");
+    withPageClaim, measureShard, checkWritable, flushWebhookBacklog } = await import("../src/server/workspace-shards");
+  const { backfillRoutes } = await import("../src/server/route-backfill");
+  const { moveClient } = await import("../src/server/move-client");
+  process.env.TOKEN_ENCRYPTION_KEY = "12".repeat(32);
   const { runWorkerJob } = await import("../src/server/worker");
   const options = { host: "127.0.0.1", port, user: "postgres", ssl: false };
   const control = new Pool({ ...options, database: "postgres" });
@@ -63,6 +66,9 @@ async function main() {
         await db.query("insert into mori_resources(tenant_id,id,name,type,token_encrypted,connected_by) values ($1,$2,'QA','page','test',$3)", [tenant, shard.id, user]);
       }));
     }
+    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 1, pages: 2 });
+    assert.deepEqual(await backfillRoutes(true), { apply: true, clients: 1, pages: 2 });
+    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 0, pages: 0 });
     const visible = await listWorkspaces(user);
     assert.equal(visible.length, 2);
     assert.deepEqual(await listWorkspaces(randomUUID()), []);
@@ -76,10 +82,17 @@ async function main() {
       }, user));
       assert.deepEqual((await shard.pool.query("select name from mori_contacts")).rows, [{ name: row.name }]);
     }));
-    await assert.rejects(onShard(east, () => withPageClaim("primary", async () => {})), { code: "23505" });
+    const eastId = visible.find(r => r.name === "east")!.id;
+    await assert.rejects(onShard(east, () => withPageClaim("primary", eastId, async () => {})), { code: "23505" });
     const payload = { object: "page" as const, entry: [{ id: "primary" }, { id: "east" }] };
+    await east.pool.query("update mori_private.storage set stop_bytes=1");
     await queueWebhook("test", payload);
     await queueWebhook("test", payload);
+    assert.equal((await primary.pool.query("select * from mori_private.webhook_backlog")).rowCount, 1);
+    assert.equal((await east.pool.query("select * from mori_webhook_events")).rowCount, 0);
+    await east.pool.query("update mori_private.storage set stop_bytes=450000000");
+    await flushWebhookBacklog();
+    assert.equal((await primary.pool.query("select * from mori_private.webhook_backlog")).rowCount, 0);
     await runWorkerJob("webhooks");
     for (const shard of shards)
       assert.deepEqual((await shard.pool.query("select status,payload from mori_webhook_events")).rows,
@@ -114,9 +127,20 @@ async function main() {
     assert.equal((await east.pool.query("select name from mori_tenants where id=$1", [tenant])).rows[0].name, "New");
     assert.equal((await east.pool.query("delete from mori_webhook_events")).rowCount, 1);
     await east.pool.query("update mori_private.storage set stop_bytes=450000000");
-    await primary.pool.query("insert into mori_tenants(id,name) values ($1,'Duplicate')", [tenant]);
+    await assert.rejects(primary.pool.query("insert into mori_tenants(id,name) values ($1,'Duplicate')", [tenant]));
+    await primary.pool.query("update mori_private.tenant_routes set status='frozen' where tenant_id=$1", [tenant]);
     await assert.rejects(workspaceShard(tenant));
     await assert.rejects(measureShard({ ...east, id: "wrong" }));
+    const original = visible.find(r => r.name === "primary")!.id;
+    await assert.rejects(moveClient(original, "east"));
+    await primary.pool.query("update mori_tenants set archived_at=now() where id=$1",[original]);
+    assert.equal((await moveClient(original,"east")).apply, false);
+    assert((await moveClient(original,"east",true)).rows > 3);
+    assert.equal(await workspaceShard(original), east);
+    assert.equal((await east.pool.query("select name from mori_contacts where tenant_id=$1",[original])).rows[0].name,"primary");
+    assert(!(await listWorkspaces(user)).some(row=>row.id===original));
+    await east.pool.query("update mori_tenants set archived_at=null where id=$1",[original]);
+    assert((await listWorkspaces(user)).some(row=>row.id===original));
     console.log("PASS: two databases, workspace routing, RLS, webhook isolation and replay, worker, placement, capacity guard and ambiguous ownership.");
   } finally {
     await closePools();

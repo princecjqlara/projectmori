@@ -6,25 +6,19 @@ import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 async function main() {
   const { createClient } = await import("@supabase/supabase-js");
-  const { qaDatabase, cleanupQa } = await import("./qa-support");
+  const { qaDatabase, cleanupQa, qaUser, qaEmployee } = await import("./qa-support");
   const client = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.SUPABASE_SECRET_KEY!,
     { auth: { persistSession: false, autoRefreshToken: false } },
   );
-  const email = `mori-qa-${randomUUID()}@example.invalid`,
-    password = `Mori!${randomUUID()}`;
   let userId: string | undefined,
     tenantId: string | undefined;
   try {
-    const { data: created, error } = await client.auth.admin.createUser({
-      email,
-      password,
-      email_confirm: true,
-      user_metadata: { full_name: "Mori Sync QA" },
-    });
-    if (error) throw error;
-    userId = created.user!.id;
+    const account = await qaUser("Mori Sync QA");
+    const {email,password}=account;
+    userId = account.id;
+    await qaEmployee(account);
     const signed = await client.auth.signInWithPassword({ email, password });
     if (signed.error) throw signed.error;
     const token = signed.data.session!.access_token;
@@ -43,7 +37,8 @@ async function main() {
     }
 
     // -- bootstrap ------------------------------------------------------------
-    const workspace = await call("workspaces", "POST", {
+    const workspace = await call("agency", "POST", {
+      action:"create",
       name: "Mori Sync QA ephemeral",
     });
     assert.equal(workspace.status, 200, JSON.stringify(workspace.json));

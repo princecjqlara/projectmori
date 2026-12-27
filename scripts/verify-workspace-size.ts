@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createClient } from "@supabase/supabase-js";
-import { cleanupQa, qaAuth, qaDatabase, qaUser } from "./qa-support";
+import { cleanupQa, qaAuth, qaDatabase, qaUser, qaEmployee } from "./qa-support";
 import { uploadBucket } from "../src/lib/uploads";
 
 // A one-page PDF with extra whitespace between objects. The transfer exceeds
@@ -33,6 +33,7 @@ async function main() {
   const user = await qaUser("Mori transfer QA");
   let tenant = "", temporaryPath = "";
   try {
+    await qaEmployee(user);
     const client = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!,
       process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
       { auth: { persistSession: false, autoRefreshToken: false } });
@@ -41,7 +42,7 @@ async function main() {
     async function call(path: string, body?: object, tag?: string) {
       const response = await fetch(origin + "/api/" + path, {
         redirect: "error",
-        method: body ? "POST" : "GET",
+        method: path==="settings" ? "PATCH" : body ? "POST" : "GET",
         headers: {
           Authorization: "Bearer " + data.session!.access_token, "x-tenant-id": tenant,
           "Content-Type": "application/json", ...(tag ? { "If-None-Match": tag } : {}),
@@ -51,10 +52,11 @@ async function main() {
       assert.equal(response.status, tag ? 304 : 200, path + " status " + response.status);
       return response;
     }
-    const created = await call("workspaces", { name: "Transfer QA", business_profile: {
+    const created = await call("agency", { action:"create", name: "Transfer QA" });
+    tenant = (await created.json()).id;
+    await call("settings", { business_profile: {
       hours: "Monday only", offerings: [{ name: "Session", pricing: "fixed", price_minor: 50000 }],
     } });
-    tenant = (await created.json()).id;
     assert.equal((await pool.query("select 1 from mori_memberships where tenant_id=$1 and user_id=$2 and role='head'",
       [tenant, user.id])).rowCount, 1);
     await pool.query(`insert into mori_contacts(tenant_id,name,notes)

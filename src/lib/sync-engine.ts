@@ -3,11 +3,16 @@ import { clearCachedSnapshot, readCachedSnapshot, snapshotCacheKey, writeCachedS
 
 export type SyncResult = { snapshot: Snapshot | null; source: "server" | "cache" | "none" };
 
-type SyncOptions = { userId: string; tenantId: string; request: (path: string, options?: RequestInit) => Promise<unknown> };
+type SyncOptions = { requireLiveAccess?: boolean; userId: string; tenantId: string; request: (path: string, options?: RequestInit) => Promise<unknown> };
 
 // The ad change log cannot establish freshness of CRM data or Page access.
 export async function hydrateSnapshot(options: SyncOptions): Promise<SyncResult> {
   const key = snapshotCacheKey(options.userId, options.tenantId);
+  // A previously downloaded snapshot cannot prove that Page grants still exist.
+  if (options.requireLiveAccess) {
+    await clearCachedSnapshot(key);
+    return { snapshot: (await options.request("snapshot")) as Snapshot, source:"server" };
+  }
   try {
     const snapshot = (await options.request("snapshot")) as Snapshot;
     await writeCachedSnapshot(key, snapshot);

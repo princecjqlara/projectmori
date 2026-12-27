@@ -1,4 +1,4 @@
-export type Role = "head" | "admin" | "member";
+export type Role = "head" | "admin" | "member" | "client";
 export type Stage = "qualified" | "not_qualified" | "converted";
 export type BotState = "intake" | "faq" | "human" | "stopped";
 export type IntakeField = {
@@ -49,6 +49,15 @@ export type Contact = {
   opted_out: boolean;
   assigned_to: string | null;
   updated_at?: string;
+  messenger_name?: string | null;
+  profile_pic?: string | null;
+  shared_by_me?: string[];
+  address?: string | null;
+  birthday?: string | null;
+  tags?: string[];
+  interests?: string | null;
+  custom_fields?: Record<string, string>;
+  shared_with?: string[];
   autofill_evidence?: Record<string, AutofillEvidence>;
 };
 export type AutofillEvidence = {
@@ -148,6 +157,7 @@ export type AuditEvent = {
   created_at: string;
 };
 export type Snapshot = {
+  page_fields?: Record<string, IntakeField[]>;
   tenant: Tenant;
   contacts: Contact[];
   orders: Order[];

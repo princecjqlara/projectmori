@@ -1,4 +1,4 @@
-import { qaAuth, qaUser, cleanupQa } from "./qa-support";
+import { qaAuth, qaUser, qaEmployee, cleanupQa } from "./qa-support";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import https from "node:https";
@@ -31,6 +31,9 @@ async function main() {
   try {
     const a = await qaUser("Tenant A owner"); users.push(a.id);
     const b = await qaUser("Tenant B owner"); users.push(b.id);
+    await qaEmployee(a);
+    await qaEmployee(b);
+    const customer = await qaUser("Invited business"); users.push(customer.id);
     const member = await qaUser("Assigned member"); users.push(member.id);
     const administrator = await qaUser("Workspace administrator"); users.push(administrator.id);
     async function login(user: typeof a) {
@@ -39,8 +42,8 @@ async function main() {
       return data.session!.access_token;
     }
     const ta = await login(a), tb = await login(b), tm = await login(member), tad = await login(administrator);
-    const wa = await call(ta, "", "workspaces", "POST", { name: "QA isolation A" }); assert.equal(wa.status, 200); tenants.push(wa.data.id);
-    const wb = await call(tb, "", "workspaces", "POST", { name: "QA isolation B" }); assert.equal(wb.status, 200); tenants.push(wb.data.id);
+    const wa = await call(ta, "", "agency", "POST", { action:"create", name: "QA isolation A" }); assert.equal(wa.status, 200); tenants.push(wa.data.id);
+    const wb = await call(tb, "", "agency", "POST", { action:"create", name: "QA isolation B" }); assert.equal(wb.status, 200); tenants.push(wb.data.id);
     const aid = wa.data.id, bid = wb.data.id;
     assert.deepEqual((await call(ta, "", "workspaces")).data.map((w: any) => w.id), [aid]);
     assert.deepEqual((await call(tb, "", "workspaces")).data.map((w: any) => w.id), [bid]);
@@ -52,8 +55,21 @@ async function main() {
     const { encrypt } = await import("../src/server/crypto");
     await pool.query("insert into mori_resources (tenant_id,id,name,type,token_encrypted,connected_by) values ($1,$2,'QA assigned Page','page',$4,$5),($1,$3,'QA unassigned Page','page',$4,$5)", [aid, pa, pb, encrypt("unusable-qa-token"), a.id]);
     await pool.query("update mori_tenants set bot_enabled=false,autofill_enabled=false where id=$1", [aid]);
-    assert.equal((await call(ta, aid, "members", "POST", { email: administrator.email, name: "Administrator", role: "admin", assignments: [] })).status, 200);
-    assert.equal((await call(tad, aid, "members", "POST", { email: member.email, name: "Assigned member", role: "member", assignments: [pa] })).status, 200);
+    await pool.query("insert into mori_private.page_routes(page_id,tenant_id,active) values($1,$3,true),($2,$3,true)",[pa,pb,aid]);
+    assert.equal((await call(ta, aid, "agency", "POST", { action:"employee",email: administrator.email, name: "Team Leader", role: "admin", leaderId:null })).status, 200);
+    assert.equal((await call(ta, aid, "agency", "POST", { action:"employee",email: member.email, name: "Assigned staff", role: "member", leaderId:administrator.id })).status, 200);
+    const grant=(token:string,userId:string,resources:string[])=>call(token,aid,"agency","POST",{action:"assign",userId,resources,revoke:false});
+    assert.equal((await grant(ta,administrator.id,[pa])).status,200);
+    assert.equal((await grant(tad,member.id,[pb])).status,403);
+    assert.equal((await grant(tad,member.id,[pa])).status,200);
+    assert.equal((await call(ta,aid,"agency","POST",{action:"invite",email:customer.email,name:"Invited business"})).status,200);
+    const tc=await login(customer);
+    assert.equal((await call(tc,aid,"workspaces","POST",{name:"Blocked"})).status,403);
+    assert.equal((await call(tc,aid,"agency","POST",{action:"create",name:"Blocked"})).status,403);
+    assert.equal((await call(tc,aid,"facebook/connect","POST",{})).status,403);
+    assert.equal((await call(tc,aid,"studio","POST",{action:"import",page:pa})).status,403);
+    assert.equal((await call(tm,aid,"agency","POST",{action:"archive",id:aid,archived:true})).status,403);
+    assert.equal((await call(tad,aid,"studio?page="+pb)).status,403);
     const ca = await call(ta, aid, "contacts", "POST", { name: "Assigned test contact", page_id: pa }); assert.equal(ca.status, 200);
     const cb = await call(ta, aid, "contacts", "POST", { name: "Unassigned test contact", page_id: pb }); assert.equal(cb.status, 200);
     const ms = await call(tm, aid, "snapshot"); assert.equal(ms.status, 200);
@@ -76,9 +92,10 @@ async function main() {
     assert.equal((await call(tm, aid, "settings", "PATCH", { name: "Blocked" })).status, 403);
     assert.equal((await call(tm, aid, `contacts/${cb.data.id}`, "PATCH", { notes: "Blocked" })).status, 404);
     assert.equal((await call(tm, aid, "members", "POST", { email: b.email, name: "Blocked", role: "admin", assignments: [] })).status, 403);
-    assert.equal((await call(tad, aid, "members", "POST", { email: b.email, name: "Blocked", role: "head", assignments: [] })).status, 400);
-    assert.equal((await call(tad, aid, "members", "POST", { email: b.email, name: "Blocked", role: "admin", assignments: [] })).status, 403);
-    assert.equal((await call(tad, aid, "snapshot")).data.contacts.length, 2);
+    assert.equal((await call(tad, aid, "agency", "POST", { action:"employee",email: b.email, name: "Blocked", role: "head", leaderId:null })).status, 400);
+    assert.equal((await call(tad, aid, "agency", "POST", { action:"employee",email: b.email, name: "Blocked", role: "admin", leaderId:null })).status, 403);
+    assert.equal((await call(tad, aid, "snapshot")).data.contacts.length, 1);
+    assert.deepEqual((await call(tc,aid,"snapshot")).data.contacts,[]);
     assert.equal((await call(tad, bid, "snapshot")).status, 403);
     assert.equal((await call(tb, aid, `contacts/${ca.data.id}`, "PATCH", { notes: "Blocked" })).status, 403);
     console.log("PASS: real email login, empty onboarding, separate tenants, assigned-Page visibility, protected tokens, head/admin/member permissions, and blocked role escalation.");

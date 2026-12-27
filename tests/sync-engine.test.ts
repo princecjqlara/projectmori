@@ -49,3 +49,13 @@ it("sends each queued edit in sequence and preserves every result", async () => 
   expect((await flushMutations(options, queue)).map(item => item.clientMutationId)).toEqual(["a", "b"]);
   expect(request).toHaveBeenCalledTimes(2);
 });
+
+it("does not restore revoked Page grants or persist client data when live access is required", async () => {
+  request.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await expect(hydrateSnapshot({...options,requireLiveAccess:true})).rejects.toThrow("Failed to fetch");
+  expect(clearCachedSnapshot).toHaveBeenCalledWith("actor:workspace");
+  expect(readCachedSnapshot).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce({contacts:[]});
+  await hydrateSnapshot({...options,requireLiveAccess:true});
+  expect(writeCachedSnapshot).not.toHaveBeenCalled();
+});

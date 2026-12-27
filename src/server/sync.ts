@@ -27,8 +27,13 @@ type Insight = {
 export async function syncAds(tenant: Tenant, actorId: string | null) {
   const pool = currentPool();
   const { rows: accounts } = await pool.query<Account>(
-    "select id,token_encrypted,currency,timezone from mori_resources where tenant_id=$1 and type='ad_account' and status='connected'",
-    [tenant.id],
+    `select id,token_encrypted,currency,timezone from mori_resources r
+     where tenant_id=$1 and type='ad_account' and status='connected' and
+       ($2::uuid is null or exists (
+         select from mori_memberships m where m.tenant_id=r.tenant_id and m.user_id=$2
+           and (m.role='head' or (m.role='admin' and exists (
+             select from mori_assignments a where a.tenant_id=r.tenant_id and a.user_id=$2 and a.resource_id=r.id)))))`,
+    [tenant.id,actorId],
   );
   let adCount = 0,
     days = 0;

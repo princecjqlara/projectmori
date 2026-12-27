@@ -1,9 +1,9 @@
 import { test, expect, type Page } from "@playwright/test";
-import { qaUser, qaAuth, cleanupQa, qaDatabase } from "../../scripts/qa-support";
+import { qaEmployee, qaUser, qaAuth, cleanupQa, qaDatabase } from "../../scripts/qa-support";
 
 let user: Awaited<ReturnType<typeof qaUser>>;
 const tenants: string[] = [];
-test.beforeAll(async () => { user = await qaUser("Mori browser verification"); });
+test.beforeAll(async () => { user = await qaUser("Mori browser verification"); await qaEmployee(user); });
 test.afterAll(async () => {
   test.setTimeout(120000);
   if (!user) return;
@@ -26,12 +26,11 @@ test("signed-out visitors see the real sign-in page on desktop and phone", async
   await expect(page.getByRole("button", { name: "Continue with Facebook" })).toBeVisible();
   await expect(page.locator(".app-shell")).toHaveCount(0);
   await page.screenshot({ path: ".local/sign-in-desktop.png", fullPage: true });
-  await page.getByRole("button", { name: "Create an account", exact: true }).click();
-  await expect(page.getByLabel("Your name")).toBeVisible();
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Create an account" })).toHaveCount(0);
+  await expect(page.getByText(/Access is by invitation/)).toBeVisible();
   await page.getByRole("button", { name: "Forgot password?" }).click();
   await expect(page.getByRole("button", { name: "Send reset link" })).toBeVisible();
-  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await page.getByRole("button", { name: "Back to sign in", exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByLabel("Email address")).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
@@ -41,8 +40,12 @@ test("real email sign-in, empty workspace, persisted order, workspace switch, an
   test.setTimeout(180000);
   const errors: string[] = []; page.on("pageerror", e => errors.push(e.message));
   await login(page);
-  const create = page.getByRole("dialog", { name: "Create your workspace" });
-  await create.getByLabel("Business or workspace name").fill("Browser QA workspace A");
+  await page.getByLabel("New business name").fill("Browser QA workspace A");
+  await page.getByRole("button",{name:"Create client",exact:true}).click();
+  await expect(page.locator(".workspace-picker strong")).toHaveText("Browser QA workspace A");
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  await page.getByRole("button",{name:"Set up business profile"}).click();
+  const create = page.getByRole("dialog",{name:"Business profile"});
   await create.getByLabel("What do you offer?").fill("Studio photography");
   await create.getByLabel("Business hours").fill("9 am to 6 pm");
   await create.screenshot({ path: ".local/business-onboarding.png" });
@@ -56,12 +59,13 @@ test("real email sign-in, empty workspace, persisted order, workspace switch, an
   await create.getByRole("button", { name: "Review" }).click();
   await expect(create.getByText("Portrait session — PHP 2,500.50")).toBeVisible();
   await expect(create.getByRole("checkbox")).not.toBeChecked();
-  await create.getByRole("button", { name: "Create workspace", exact: true }).click();
+  await create.getByRole("button", { name: "Save profile", exact: true }).click();
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
   await expect(page.getByRole("heading", { name: /Good (morning|afternoon|evening)/ })).toBeVisible();
   await expect(page.locator(".sample-banner")).toHaveCount(0);
   await expect(page.getByText("Alex Morgan", { exact: true })).toHaveCount(0);
   await page.screenshot({ path: ".local/overview-desktop.png", fullPage: true });
-  for (const label of ["Performance calendar", "Conversations", "Sales pipeline", "Orders", "Ad creatives", "Reports & patterns", "Knowledge & FAQ", "Team & access", "Settings"]) {
+  for (const label of ["Performance calendar", "Conversations", "Sales pipeline", "Orders", "Ad creatives", "Reports & patterns", "Knowledge & FAQ", "Settings"]) {
     await page.getByRole("button", { name: label, exact: true }).click();
     await expect(page.locator("main h1")).toBeVisible();
   }
@@ -103,19 +107,8 @@ test("real email sign-in, empty workspace, persisted order, workspace switch, an
   await page.getByRole("button", { name: "Contacts", exact: true }).click();
   await expect(page.getByRole("button", { name: "Open Temporary browser contact" })).toBeVisible();
   await page.locator(".workspace-picker").click();
-  await create.getByLabel("Business or workspace name").fill("Browser QA workspace B");
-  await page.setViewportSize({ width: 390, height: 844 });
-  await create.getByRole("button", { name: "Continue to pricing" }).click();
-  await create.getByRole("button", { name: "Add product or service" }).click();
-  await create.getByLabel("Pricing", { exact: true }).selectOption("quote");
-  await create.getByLabel("Product or service").fill("Custom package");
-  await expect(create.getByLabel("Price (PHP)")).toHaveCount(0);
-  await create.screenshot({ path: ".local/business-pricing-mobile.png" });
-  expect(await create.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
-  await create.getByRole("button", { name: "Remove item 1" }).click();
-  await create.getByRole("button", { name: "Review" }).click();
-  await create.getByRole("button", { name: "Create workspace", exact: true }).click();
-  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.getByLabel("New business name").fill("Browser QA workspace B");
+  await page.getByRole("button",{name:"Create client",exact:true}).click();
   await expect(page.locator(".workspace-picker strong")).toHaveText("Browser QA workspace B");
   const select = page.getByLabel("Switch workspace");
   await expect(select.locator("option")).toHaveCount(2);
@@ -128,6 +121,8 @@ test("real email sign-in, empty workspace, persisted order, workspace switch, an
   await page.getByRole("button", { name: "Contacts", exact: true }).click();
   await expect(page.getByRole("button", { name: "Open Temporary browser contact" })).toHaveCount(0);
   await select.selectOption(firstId!);
+  await expect(page.locator(".workspace-picker strong")).toHaveText("Browser QA workspace A");
+  await page.getByRole("button", { name: "Overview", exact:true }).click();
   await expect(page.getByRole("heading", { name: /Good (morning|afternoon|evening)/ })).toBeVisible();
   await page.getByRole("button", { name: "Contacts", exact: true }).click();
   await expect(page.getByRole("button", { name: "Open Temporary browser contact" })).toBeVisible();
@@ -149,16 +144,12 @@ test("invitation session can set a password and view the workspace on mobile", a
   await page.getByLabel("Confirm password").fill(user.password + "Updated");
   await page.getByRole("button", { name: "Save password" }).click();
   user.password += "Updated";
-  const create = page.getByRole("dialog", { name: "Create your workspace" });
-  const greeting = page.getByRole("heading", { name: /Good (morning|afternoon|evening)/ });
-  await expect(create.or(greeting)).toBeVisible();
-  if (await create.isVisible()) {
-    await create.getByLabel("Business or workspace name").fill("Browser QA invitation workspace");
-    await create.getByRole("button", { name: "Continue to pricing" }).click();
-    await create.getByRole("button", { name: "Review" }).click();
-    await create.getByRole("button", { name: "Create workspace", exact: true }).click();
+  await expect(page.getByLabel("New business name")).toBeVisible();
+  if(!await page.locator(".workspace-select").count()){
+    await page.getByLabel("New business name").fill("Browser QA invitation workspace");
+    await page.getByRole("button",{name:"Create client",exact:true}).click();
   }
-  await expect(page.getByRole("heading", { name: /Good (morning|afternoon|evening)/ })).toBeVisible();
+  await page.getByRole("button",{name:"Overview",exact:true}).click();
   await page.setViewportSize({ width: 390, height: 844 });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await page.screenshot({ path: ".local/overview-mobile.png", fullPage: true });
@@ -169,13 +160,13 @@ test("invitation session can set a password and view the workspace on mobile", a
 test("protected endpoints reject anonymous calls and forged webhooks", async ({ request }) => {
   const id = "00112233-4455-4677-8899-aabbccddeeff";
   const routes = {
-    GET: ["workspaces", "snapshot", "sync/bootstrap", "sync/changes"],
+    GET: ["agency","studio","facebook/pages","contact-tools","workspaces", "snapshot", "sync/bootstrap", "sync/changes"],
     POST: [
-      "workspaces", "contacts", `contacts/${id}/autofill`, "orders", "messages", "media", "uploads",
+      "agency", "studio", "contact-tools", "facebook/pages", "workspaces", "contacts", `contacts/${id}/autofill`, "orders", "messages", "media", "uploads",
       "knowledge", "knowledge/search", "faqs", "members", "touchpoints/plan", "sync/mutations",
       "facebook/connect", "facebook/sync",
     ],
-    PATCH: ["settings", `members/${id}`, `contacts/${id}`, `orders/${id}`, `touchpoints/${id}`, "ads/test"],
+    PATCH: ["settings", `contacts/${id}`, `orders/${id}`, `touchpoints/${id}`, "ads/test"],
     DELETE: [`faqs/${id}`, `knowledge/${id}`],
   };
   for (const [method, paths] of Object.entries(routes)) {

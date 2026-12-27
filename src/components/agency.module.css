@@ -1,0 +1,31 @@
+.main, .body, .box { display: grid; min-width: 0; gap: 18px; border: none; margin: 0; padding: 0; }
+.main { font-size: 14px; max-width: 1200px; margin: auto; }
+.main h2 { font-size: clamp(24px, 3vw, 32px); letter-spacing: -.8px; }
+.main h3 { font-size: 18px; }
+.main p, .stat small { color: var(--muted); font-size: 13px; line-height: 1.65; }
+.box, .stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: clamp(16px, 2vw, 24px); box-shadow: var(--shadow); overflow-wrap: anywhere; }
+.stats, .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); min-width: 0; }
+.grid { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); align-items: start; flex: 1; }
+.stat { display: grid; gap: 8px; background: var(--paper); }
+.stat strong { font-size: clamp(18px, 2vw, 24px); font-variant-numeric: tabular-nums; line-height: 1.25; }
+.row, .line, .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.line, .bar { justify-content: space-between; }
+.line { padding-top: 16px; border-top: 1px solid var(--line); }
+.row > input { flex: 1 1 170px; min-width: 0; width: auto; }
+.row label { display: flex; align-items: center; gap: 5px; }
+.row input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--pine); }
+.main nav.tabs { margin-bottom: 0; overflow-x: auto; white-space: nowrap; }
+.note, .alert { background: var(--mint); color: var(--green-dark); padding: 16px; border-radius: 9px;
+  display: grid; gap: 10px; overflow-wrap: anywhere; }
+.alert { background: var(--blush); color: var(--red-ink); }
+.main details summary { font-weight: 600; cursor: pointer; }
+.main details[open] summary { margin-bottom: 16px; }
+.main progress { width: 100%; accent-color: var(--pine); }
+.main input, .main textarea { max-width: 100%; }
+@media(max-width: 600px) {
+  .main { gap: 12px; }
+  .row { width: 100%; }
+  .row > input { flex-basis: 100%; }
+  .main nav.tabs { gap: 16px; }
+}

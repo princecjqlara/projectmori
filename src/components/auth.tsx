@@ -26,8 +26,8 @@ function AuthFrame({ children }: { children: ReactNode }) {
 
 export function SignIn() {
   const router = useRouter();
-  const [mode, setMode] = useState<"login" | "signup" | "reset">("login");
-  const [email, setEmail] = useState(""), [password, setPassword] = useState(""), [name, setName] = useState("");
+  const [mode, setMode] = useState<"login" | "reset">("login");
+  const [email, setEmail] = useState(""), [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
   useEffect(() => {
     let active = true;
@@ -50,7 +50,7 @@ export function SignIn() {
       if (error) throw new Error("Facebook sign-in is temporarily unavailable. Please use email to sign in.");
     } catch (e) { setError(e instanceof Error ? e.message : "Could not start Facebook sign-in."); setBusy(false); }
   }
-  return <AuthFrame><span className="eyebrow">WELCOME TO MORI</span><h2>{mode === "signup" ? "Make room for growth." : mode === "reset" ? "Let’s get you back in." : "Welcome back."}</h2><p className="auth-description">{mode === "signup" ? "Create your account, then set up your workspace or join your team’s invitation." : mode === "reset" ? "We’ll email you a link to choose a new password." : "Sign in to your workspace and pick up the conversation."}</p>
+  return <AuthFrame><span className="eyebrow">WELCOME TO MORI</span><h2>{mode === "reset" ? "Let’s get you back in." : "Welcome back."}</h2><p className="auth-description">{mode === "reset" ? "We’ll email you a link to choose a new password." : "Sign in to your workspace and pick up the conversation."}</p>
     {mode !== "reset" && <><Button className="facebook-signin" type="button" disabled={busy} onClick={() => void facebook()}><svg width="19" height="19" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M22 12a10 10 0 1 0-11.56 9.88v-6.99H7.9V12h2.54V9.8c0-2.5 1.5-3.9 3.78-3.9 1.1 0 2.24.2 2.24.2v2.46H15.2c-1.24 0-1.64.77-1.64 1.56V12h2.78l-.44 2.89H13.56v6.99A10 10 0 0 0 22 12Z" /></svg>Continue with Facebook</Button><div className="auth-divider"><span />or continue with email<span /></div></>}
     <form className="form-stack" onSubmit={async e => {
       e.preventDefault(); setBusy(true); setError(""); setNotice("");
@@ -59,11 +59,6 @@ export function SignIn() {
           const { error } = await supabase().auth.signInWithPassword({ email: email.trim(), password });
           if (error) throw error;
           router.replace("/"); router.refresh();
-        } else if (mode === "signup") {
-          const { data, error } = await supabase().auth.signUp({ email: email.trim(), password, options: { data: { full_name: name.trim() }, emailRedirectTo: `${window.location.origin}/auth/callback` } });
-          if (error) throw error;
-          if (data.session) { router.replace("/"); router.refresh(); }
-          else setNotice("Check your email to confirm your account, then sign in. If you already have an account, use Sign in below.");
         } else {
           const { error } = await supabase().auth.resetPasswordForEmail(email.trim(), { redirectTo: `${window.location.origin}/auth/callback?next=/set-password` });
           if (error) throw error;
@@ -72,14 +67,13 @@ export function SignIn() {
       } catch (e) { setError(e instanceof Error ? e.message : "Could not complete sign-in."); }
       finally { setBusy(false); }
     }}>
-      {mode === "signup" && <Field label="Your name"><input required maxLength={100} autoComplete="name" value={name} onChange={e => setName(e.target.value)} /></Field>}
       <Field label="Email address"><input required type="email" autoComplete="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="you@yourbusiness.com" /></Field>
-      {mode !== "reset" && <Field label="Password"><input required type="password" minLength={mode === "signup" ? 8 : undefined} autoComplete={mode === "signup" ? "new-password" : "current-password"} value={password} onChange={e => setPassword(e.target.value)} /></Field>}
+      {mode !== "reset" && <Field label="Password"><input required type="password" autoComplete="current-password" value={password} onChange={e => setPassword(e.target.value)} /></Field>}
       {mode === "login" && <button className="auth-text-button auth-forgot" type="button" onClick={() => changeMode("reset")}>Forgot password?</button>}
       {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="auth-notice" role="status">{notice}</p>}
-      <Button variant="primary" className="auth-submit" disabled={busy}>{busy ? <Loader2 className="spin" size={17} /> : <>{mode === "signup" ? "Create account" : mode === "reset" ? "Send reset link" : "Sign in"}<ArrowRight size={17} /></>}</Button>
+      <Button variant="primary" className="auth-submit" disabled={busy}>{busy ? <Loader2 className="spin" size={17} /> : <>{mode === "reset" ? "Send reset link" : "Sign in"}<ArrowRight size={17} /></>}</Button>
     </form>
-    <p className="auth-switch">{mode === "login" ? "New to Mori?" : "Already have an account?"} <button className="auth-text-button" type="button" disabled={busy} onClick={() => changeMode(mode === "login" ? "signup" : "login")}>{mode === "login" ? "Create an account" : "Sign in"}</button></p>
+    <p className="auth-switch">{mode === "login" ? "Access is by invitation. Ask your Mori team for an invite." : <button className="auth-text-button" type="button" disabled={busy} onClick={() => changeMode("login")}>Back to sign in</button>}</p>
   </AuthFrame>;
 }
 

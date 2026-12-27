@@ -1,7 +1,11 @@
-import { checkedShards, checkWritable } from "./workspace-shards";
+import { contactFirstName } from "@/lib/contact-details";
+import { checkedShards, checkWritable, flushWebhookBacklog } from "./workspace-shards";
 import { currentPool, onShard, transaction, audit } from "./db";
 import { contactStore } from "./contact-store";
 import { botReply } from "./bot";
+import { pageBot } from "./page-bot";
+import { withUsage } from "./ai-usage";
+import { syncContactProfile } from "./contact-profile";
 import { autofillContact } from "./autofill";
 import { isOptOutMessage } from "@/lib/intake";
 import { sendMessage } from "./facebook";
@@ -34,13 +38,13 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
     return;
   const externalId = event.message?.mid || event.postback?.mid;
   const { rows: resources } = await pool.query(
-    "select tenant_id from mori_resources where id=$1 and type='page' and status='connected'",
-    [pageId],
+    "select tenant_id from mori_resources where id=$1 and type='page' and status='connected' and (connected_since is null or connected_since <= $2::timestamptz)",
+    [pageId, event.timestamp ? new Date(event.timestamp).toISOString() : null],
   );
   for (const resource of resources) {
     const tenantId = resource.tenant_id;
     const tenant = (
-      await pool.query<Tenant>("select * from mori_tenants where id=$1", [
+      await pool.query<Tenant>("select * from mori_tenants where id=$1 and archived_at is null", [
         tenantId,
       ])
     ).rows[0];
@@ -133,11 +137,13 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
     });
     if (result.fresh) {
       let current = result.contact;
+      const active = await pageBot(tenant, pageId);
       if (
+        active.autofill_enabled &&
         !isOptOutMessage(event.message?.text || event.postback?.title || "")
       ) {
         try {
-          current = (await autofillContact(tenant, current)).contact;
+          current = (await autofillContact(active, current)).contact;
         } catch {
           await audit(pool, tenantId, null, "contact.autofill_failed", {
             contact_id: current.id,
@@ -145,12 +151,12 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
         }
       }
       try {
-        await botReply(
-          tenant,
+        await withUsage({tenant:tenantId, page:pageId, contact:current.id, purpose:"bot"}, () => botReply(
+          active,
           current,
           event.message?.text || event.postback?.title || "",
           result.first,
-        );
+        ));
       } catch {
         await pool.query(
           "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2",
@@ -160,6 +166,8 @@ export async function ingestFacebookEvent(pageId: string, event: RemoteEvent) {
           contact_id: result.contact.id,
         });
       }
+      if (event.message && !isOptOutMessage(event.message.text || ""))
+        await syncContactProfile(tenantId, current.id).catch(() => {});
     }
   }
 }
@@ -217,18 +225,30 @@ export async function processWebhookBatch(limit = 50, eventId?: string, deadline
 export async function processTouchpointBatch(limit = 50, deadline = Infinity) {
   const pool = currentPool();
   let sent = 0;
-  const due = await pool.query<Touchpoint & { tenant_id: string }>("select tp.* from mori_touchpoints tp join mori_tenants t on t.id=tp.tenant_id where t.bot_enabled and tp.status='scheduled' and tp.scheduled_at<=now() order by tp.scheduled_at limit $1", [limit]);
+  const due = await pool.query<Touchpoint & { tenant_id: string }>(
+    `select tp.* from mori_touchpoints tp
+      join mori_tenants t on t.id=tp.tenant_id
+      join mori_contacts c on c.tenant_id=tp.tenant_id and c.id=tp.contact_id
+      join mori_private.page_bots b on b.tenant_id=c.tenant_id and b.page_id=c.page_id
+     where t.archived_at is null and b.enabled and tp.status='scheduled'
+       and tp.scheduled_at<=now() order by tp.scheduled_at limit $1`, [limit]);
   for (const tp of due.rows) {
     if (Date.now() >= deadline) break;
     const contact = await contactStore(pool, tp.tenant_id, tp.contact_id).read();
     const tenant = (await pool.query<Tenant>("select * from mori_tenants where id=$1", [tp.tenant_id])).rows[0];
-    if (!tenant || !contact || !tenant.bot_enabled) continue;
+    if (!tenant || !contact) continue;
+    const active = await pageBot(tenant, contact.page_id);
+    const template = active.followup_templates[tp.day_number-1];
+    if (!active.bot_enabled || !template) {
+      await pool.query("update mori_touchpoints set status='needs_human',reason='Bot, follow-up or subscription inactive' where id=$1 and status='scheduled'",[tp.id]);
+      continue;
+    }
     const stopped = contact.opted_out || contact.stage === "converted" || ["stopped", "human"].includes(contact.bot_state);
     const permission = messagePermission(contact, "bot", Date.now(), process.env.FACEBOOK_AD_WINDOW_ENABLED === "true");
     if (stopped || !permission.allowed || Date.now() - Date.parse(tp.scheduled_at) > 3 * 3600000) { await pool.query("update mori_touchpoints set status=$2,reason=$3 where id=$1", [tp.id, stopped ? "cancelled" : "needs_human", stopped ? "Contact converted, opted out, or in human care" : !permission.allowed ? permission.reason : "Scheduled time passed by more than three hours"]); continue; }
     const claim = await pool.query("update mori_touchpoints set status='sending' where tenant_id=$1 and contact_id=$2 and id=$3 and status='scheduled' and scheduled_at<=now()", [tp.tenant_id, tp.contact_id, tp.id]);
     if (!claim.rowCount) continue;
-    try { await sendMessage(pool, tenant.id, contact, tp.template, "bot"); await pool.query("update mori_touchpoints set status='sent' where id=$1", [tp.id]); sent++; }
+    try { await sendMessage(pool, tenant.id, contact, template.replaceAll("{name}",contactFirstName(contact)), "bot"); await pool.query("update mori_touchpoints set status='sent' where id=$1", [tp.id]); sent++; }
     catch { await pool.query("update mori_touchpoints set status='needs_human',reason='Delivery failed or uncertain; inspect before retrying' where id=$1", [tp.id]); }
   }
   return { sent };
@@ -242,7 +262,7 @@ export async function syncTenantBatch(limit = 3, deadline = Infinity) {
   const stale = await pool.query<{ id: string }>(
     `select t.id from mori_tenants t left join mori_audit a
        on a.tenant_id=t.id and a.action in ('facebook.sync_tick','facebook.sync_failed')
-     where (t.automation_enabled or t.bot_enabled)
+     where t.archived_at is null and (t.automation_enabled or t.bot_enabled)
        and exists(select 1 from mori_resources r where r.tenant_id=t.id and r.type='ad_account' and r.status='connected')
      group by t.id having max(a.created_at) is null or max(a.created_at)<now()-interval '1 hour'
      order by max(a.created_at) nulls first limit $1`,
@@ -269,6 +289,7 @@ async function runOnShards<T>(job: () => Promise<T>) {
 }
 
 export async function runWorkerJob(job: WorkerJob = "webhooks") {
+  if (job === "webhooks" || job === "due" || job === "recover") await flushWebhookBacklog();
   const start = Date.now();
   const deadline = start + 180_000;
   return runOnShards(() => withWorkerLock(async () => {
@@ -287,6 +308,7 @@ export async function runWorkerJob(job: WorkerJob = "webhooks") {
 }
 
 export async function runTick() {
+  await flushWebhookBacklog();
   return runOnShards(() => withWorkerLock(async () => {
     await recoverInterruptedWork();
     const webhooks = await processWebhookBatch(20);

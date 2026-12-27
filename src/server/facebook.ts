@@ -5,6 +5,7 @@ import { contactStore } from "./contact-store";
 import { HttpError } from "./auth";
 import { messagePermission } from "@/lib/domain";
 import type { Contact } from "@/lib/types";
+import { botSubscriptionActive } from "./subscriptions";
 export const graphVersion = () => process.env.FACEBOOK_GRAPH_VERSION || "v27.0";
 export class FacebookGraphError extends HttpError {
   public facebookCode?: number;
@@ -85,12 +86,12 @@ export async function sendMessage(
   contact = current;
   if (sender === "bot") {
     const tenant = (
-      await pool.query("select bot_enabled from mori_tenants where id=$1", [
-        tenantId,
+      await pool.query("select b.enabled from mori_private.page_bots b join mori_tenants t on t.id=b.tenant_id where b.tenant_id=$1 and b.page_id=$2 and t.archived_at is null", [
+        tenantId, contact.page_id,
       ])
     ).rows[0];
     if (
-      !tenant?.bot_enabled ||
+      !tenant?.enabled || !(await botSubscriptionActive(tenantId)) ||
       contact.bot_state === "stopped" ||
       (contact.bot_state === "human" && !handoffNotice)
     )

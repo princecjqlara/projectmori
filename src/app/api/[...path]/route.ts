@@ -8,19 +8,21 @@ import {
   getUser,
   withTenant,
   HttpError,
-  adminSupabase,
   type Context,
 } from "@/server/auth";
-import { createWorkspace, listWorkspaces, recordIdentity, workspaceShard } from "@/server/workspace-shards";
-import { pool, currentPool, onShard, transaction, audit } from "@/server/db";
+import { listWorkspaces } from "@/server/workspace-shards";
+import { currentPool, audit } from "@/server/db";
+import { findEmployee } from "@/server/agency-access";
+import { contactDisplayName, contactDetailsSchema } from "@/lib/contact-details";
 import { contactStore } from "@/server/contact-store";
-import { DEFAULT_FIELDS, DEFAULT_FOLLOWUPS, moneyMinor } from "@/lib/domain";
+import { moneyMinor } from "@/lib/domain";
 import { businessProfileSchema } from "@/lib/business";
 import { snapshotResponse } from "@/server/snapshot-response";
 import { prepareUpload, readUpload } from "@/server/uploads";
 import { extractKnowledge, embed, answerKnowledge } from "@/server/knowledge";
 import { sendMessage } from "@/server/facebook";
 import { planTouchpoints } from "@/server/bot";
+import type { IntakeField } from "@/lib/types";
 import { autofillContact } from "@/server/autofill";
 import { isJevConfigured, jevConfiguration } from "@/server/jev";
 import type { Contact } from "@/lib/types";
@@ -53,12 +55,26 @@ async function contactFor(ctx: Context, id: string, lock = false): Promise<Conta
 }
 async function snapshot(ctx: Context) {
   const t = ctx.tenant.id;
+  if (ctx.role === "client") {
+    const { id, name, role, timezone, currency, business_profile, intake_fields, followup_templates } = ctx.tenant;
+    const { rows: resources } = await ctx.db.query(
+      "select id,name,type,status from mori_resources where tenant_id=$1 and type='page' order by name", [t]);
+    return {
+      tenant: { id, name, role, timezone, currency, business_profile, intake_fields, followup_templates },
+      resources, contacts: [], orders: [], ads: [], spend: [], members: [], documents: [],
+      faqs: [], touchpoints: [], messages: [], audit: [], integrations: { facebook: !!resources.length },
+    };
+  }
   // The authenticated DB role applies RLS to every collection, including calendar totals.
   // Bounded collections: messages/spend are the fastest-growing tables, so the snapshot
   // takes a recent window and inbox views fetch older history per conversation.
   const queries = {
     contacts:
-      "select * from mori_contacts where tenant_id=$1 order by first_inquiry_at desc,id",
+      `select c.*, coalesce(s.users,'{}') shared_with,coalesce(s.mine,'{}') shared_by_me from mori_contacts c
+       left join (select contact_id,array_agg(user_id) users,
+         array_agg(user_id) filter(where shared_by=$2) mine from mori_contact_shares
+         where tenant_id=$1 group by contact_id) s on s.contact_id=c.id
+       where c.tenant_id=$1 order by c.first_inquiry_at desc,c.id`,
     orders:
       "select * from mori_orders where tenant_id=$1 order by created_at desc,id",
     ads: "select * from mori_ads where tenant_id=$1 order by name",
@@ -81,11 +97,17 @@ async function snapshot(ctx: Context) {
   const collections: Record<string, unknown[]> = {};
   // A transaction owns one connection; keep its queries sequential.
   for (const [key, sql] of Object.entries(queries))
-    collections[key] = (await ctx.db.query(sql, [t])).rows;
+    collections[key] = (await ctx.db.query(sql, key==="contacts" ? [t,ctx.userId] : [t])).rows;
+  collections.contacts = (collections.contacts as Contact[]).map(contact => ({
+    ...contact, name: contactDisplayName(contact),
+  }));
+  const pages = (collections.resources as {type:string;id:string}[])
+    .filter(resource => resource.type === "page").map(resource => resource.id);
   const profile = businessProfileSchema.safeParse(ctx.tenant.business_profile);
   return {
     tenant: { ...ctx.tenant, business_profile: profile.success ? profile.data : null },
     ...collections,
+    page_fields: await publishedFields(ctx, pages),
     integrations: {
       supabase: true,
       cloudinary: !!process.env.CLOUDINARY_API_SECRET,
@@ -109,8 +131,18 @@ async function syncMetadata(ctx: Context, sql: string, args: unknown[]) {
   return result.rows;
 }
 
+// Call only with Page IDs from resources or contacts already filtered by RLS.
+async function publishedFields(ctx: Context, pages: string[]): Promise<Record<string, IntakeField[]>> {
+  if (!pages.length) return {};
+  const rows = await syncMetadata(ctx,
+    "select page_id, live->'fields' as fields from mori_private.page_bots where tenant_id=$1 and page_id=any($2::text[]) and jsonb_typeof(live->'fields')='array'",
+    [ctx.tenant.id, pages],
+  );
+  return Object.fromEntries(rows.map(row => [row.page_id, row.fields]));
+}
+
 async function syncBootstrap(ctx: Context) {
-  const cursor = ctx.role === "member" ? 0 : (await syncMetadata(ctx,
+  const cursor = ctx.role !== "head" ? 0 : (await syncMetadata(ctx,
     "select coalesce(max(sequence),0) as cursor from mori_sync_changes where tenant_id=$1",
     [ctx.tenant.id],
   ))[0].cursor;
@@ -120,7 +152,7 @@ async function syncBootstrap(ctx: Context) {
 async function syncChanges(ctx: Context, since: number) {
   // Assignments can change independently of this log. Members need a fresh RLS snapshot.
   const reset = { changes: [], cursor: 0, more: false, reset_required: true };
-  if (ctx.role === "member") return reset;
+  if (ctx.role !== "head") return reset;
   const rows = await syncMetadata(ctx,
     `select sequence,entity_type,entity_id,operation,occurred_at,
        case when operation='delete' then null
@@ -229,7 +261,8 @@ export async function GET(request: Request, context: RouteContext) {
       path.length === 2 && path.join("/") === "sync/bootstrap") {
     try {
       // Authenticate and apply RLS before considering any client-side ETag.
-      const value = await withTenant(request, path[0] === "snapshot" ? snapshot : syncBootstrap);
+      const value = await withTenant(request, path[0] === "snapshot" ? snapshot : syncBootstrap,
+        ["head", "admin", "member", "client"]);
       return snapshotResponse(value, request);
     } catch (error) {
       return apiError(error);
@@ -240,7 +273,12 @@ export async function GET(request: Request, context: RouteContext) {
       throw new HttpError(404, "Endpoint not found.");
     if (path[0] === "workspaces") {
       const user = await getUser(request);
-      return listWorkspaces(user.id);
+      const accounts = await listWorkspaces(user.id);
+      if (new URL(request.url).searchParams.has("directory")) {
+        const employee = await findEmployee(user.id);
+        return { accounts, employee: employee?.role ?? null };
+      }
+      return accounts;
     }
     if (path[0] === "sync" && path[1] === "changes")
       return withTenant(request, async (ctx) => {
@@ -283,41 +321,9 @@ export async function POST(request: Request, context: RouteContext) {
       }),
     );
   return api(async () => {
-    if (path[0] === "workspaces") {
-      const user = await getUser(request);
-      const body = z
-        .object({
-          name: z.string().trim().min(2).max(100),
-          business_profile: businessProfileSchema.optional(),
-        })
-        .parse(await request.json());
-      return createWorkspace(user.id, async (db) => {
-        const id = randomUUID();
-        await db.query(
-          body.business_profile
-            ? "insert into mori_tenants (id,name,intake_fields,followup_templates,business_profile) values ($1,$2,$3,$4,$5)"
-            : "insert into mori_tenants (id,name,intake_fields,followup_templates) values ($1,$2,$3,$4)",
-          [
-            id,
-            body.name,
-            JSON.stringify(DEFAULT_FIELDS),
-            JSON.stringify(DEFAULT_FOLLOWUPS),
-            ...(body.business_profile ? [JSON.stringify(body.business_profile)] : []),
-          ],
-        );
-        await db.query(
-          "insert into mori_memberships (tenant_id,user_id,role,name,email) values ($1,$2,'head',$3,$4)",
-          [
-            id,
-            user.id,
-            user.user_metadata.full_name ||
-              user.email?.split("@")[0] ||
-              "Workspace owner",
-            user.email,
-          ],
-        );
-        return { id, name: body.name, role: "head" };
-      });
+    if (["workspaces","members"].includes(path[0])) {
+      await getUser(request);
+      throw new HttpError(403, "Only employees can provision client accounts through Clients & team.");
     }
     if (path[0] === "contacts" && path[1] && path[2] === "autofill")
       return withTenant(request, async (ctx) => {
@@ -328,7 +334,10 @@ export async function POST(request: Request, context: RouteContext) {
           );
         const contact = await contactFor(ctx, path[1]);
         try {
-          return await autofillContact(ctx.tenant, contact, {
+          const fields = contact.page_id
+            ? (await publishedFields(ctx, [contact.page_id]))[contact.page_id] ?? []
+            : ctx.tenant.intake_fields;
+          return await autofillContact({ ...ctx.tenant, intake_fields: fields }, contact, {
             actorId: ctx.userId,
             manual: true,
             db: ctx.db,
@@ -353,7 +362,7 @@ export async function POST(request: Request, context: RouteContext) {
             notes: z.string().max(10000).optional(),
           })
           .parse(await request.json());
-        if (ctx.role === "member" && !body.page_id)
+        if (ctx.role !== "head" && !body.page_id)
           throw new HttpError(400, "Select an assigned Page for this contact.");
         if (body.page_id) {
           const { rows } = await ctx.db.query(
@@ -499,7 +508,6 @@ export async function POST(request: Request, context: RouteContext) {
         await planTouchpoints(currentPool(), ctx.tenant, contact);
         return { ok: true };
       });
-    if (path[0] === "members") return createMember(request);
     if (path[0] === "facebook" && path[1] === "sync")
       return withTenant(
         request,
@@ -528,10 +536,11 @@ export async function PATCH(request: Request, context: RouteContext) {
       throw new HttpError(404, "Endpoint not found.");
     if (path[0] === "contacts" && path[1])
       return withTenant(request, async (ctx) => {
-        const contact = await contactFor(ctx, path[1]);
-        const body = z
+        const contact = await contactFor(ctx, path[1], true);
+        const { baseVersion, ...body } = z
           .object({
-            name: z.string().trim().min(1).max(150).optional(),
+            ...contactDetailsSchema.shape,
+            baseVersion: z.string().optional(),
             stage: z.enum(["qualified", "not_qualified"]).optional(),
             bot_state: z.enum(["intake", "faq", "human", "stopped"]).optional(),
             notes: z.string().max(20000).optional(),
@@ -545,6 +554,17 @@ export async function PATCH(request: Request, context: RouteContext) {
           })
           .strict()
           .parse(await request.json());
+        if (baseVersion && contact.updated_at !== baseVersion)
+          throw new HttpError(409, "This contact changed. Reopen the profile before saving.");
+        if (body.assigned_to) {
+          const candidate = await ctx.db.query(
+            `select 1 from mori_memberships m where m.tenant_id=$1 and m.user_id=$2
+              and (m.role='head' or (m.role in ('admin','member') and exists (
+                select from mori_assignments a where a.tenant_id=m.tenant_id
+                and a.user_id=m.user_id and a.resource_id=$3)))`,
+            [ctx.tenant.id, body.assigned_to, contact.page_id]);
+          if (!candidate.rowCount) throw new HttpError(403, "Choose an employee with access to this Page.");
+        }
         if (body.stage && contact.converted_at)
           throw new HttpError(
             409,
@@ -571,7 +591,7 @@ export async function PATCH(request: Request, context: RouteContext) {
             ctx.tenant.id,
             contact.id,
             ...entries.map(([key, v]) =>
-              ["form_answers", "objections"].includes(key)
+              ["form_answers", "objections", "custom_fields", "tags"].includes(key)
                 ? JSON.stringify(v)
                 : v,
             ),
@@ -590,7 +610,7 @@ export async function PATCH(request: Request, context: RouteContext) {
           contact_id: contact.id,
           fields: entries.map(([key]) => key),
         });
-        return { ok: true };
+        return { ok: true, updated_at: (await contactFor(ctx, contact.id)).updated_at };
       });
     if (path[0] === "orders" && path[1])
       return withTenant(request, async (ctx) => {
@@ -641,7 +661,6 @@ export async function PATCH(request: Request, context: RouteContext) {
                 .max(1e11)
                 .optional(),
               automation_enabled: z.boolean().optional(),
-              bot_enabled: z.boolean().optional(),
               autofill_enabled: z.boolean().optional(),
               aov_spend_multiplier: z.number().min(0.5).max(10).optional(),
               intake_fields: z.array(field).min(1).max(20).optional(),
@@ -709,7 +728,6 @@ export async function PATCH(request: Request, context: RouteContext) {
         },
         ["head", "admin"],
       );
-    if (path[0] === "members" && path[1]) return updateMember(request, path[1]);
     if (path[0] === "touchpoints" && path[1])
       return withTenant(request, async (ctx) => {
         const result = await ctx.db.query(
@@ -771,7 +789,7 @@ async function uploadKnowledge(request: Request) {
               [ctx.tenant.id, id, chunks],
             );
           } else for (let i = 0; i < chunks.length; i++) {
-            const vector = await embed(chunks[i]);
+            const vector = await embed(chunks[i], ctx.tenant.id);
             await ctx.db.query(
               "insert into mori_chunks (tenant_id,document_id,chunk_index,content,embedding) values ($1,$2,$3,$4,$5::extensions.vector)",
               [
@@ -865,156 +883,4 @@ async function uploadMedia(request: Request) {
       };
     }),
   );
-}
-async function createMember(request: Request) {
-  // Verify the administrator before using the privileged authentication API.
-  const info = await withTenant(
-    request,
-    async (ctx) => ({
-      tenant: ctx.tenant,
-      role: ctx.role,
-      actorId: ctx.userId,
-    }),
-    ["head", "admin"],
-  );
-  const body = z
-    .object({
-      email: z.email(),
-      name: z.string().trim().min(1).max(100),
-      role: z.enum(["admin", "member"]),
-      assignments: z.array(z.string().max(100)).max(100),
-    })
-    .parse(await request.json());
-  if (info.role === "admin" && body.role !== "member")
-    throw new HttpError(403, "Only the head can create administrators.");
-  // Invitation is sent only when a workspace administrator submits this action.
-  const existing = await pool.query(
-    "select id from auth.users where lower(email)=lower($1) limit 1",
-    [body.email],
-  );
-  if (existing.rows[0])
-    return saveMember(info.tenant.id, info.actorId, existing.rows[0].id, body);
-  const { data, error } = await adminSupabase().auth.admin.inviteUserByEmail(
-    body.email,
-    {
-      data: { full_name: body.name },
-      redirectTo: `${process.env.APP_URL}/auth/callback?next=/set-password`,
-    },
-  );
-  if (error || !data.user)
-    throw new HttpError(
-      400,
-      "Invitation could not be sent. Check Supabase email delivery settings.",
-    );
-  return saveMember(info.tenant.id, info.actorId, data.user.id, body);
-}
-async function updateMember(request: Request, userId: string) {
-  uuid.parse(userId);
-  const info = await withTenant(
-    request,
-    async (ctx) => ({
-      tenant: ctx.tenant,
-      role: ctx.role,
-      actorId: ctx.userId,
-    }),
-    ["head", "admin"],
-  );
-  const body = z
-    .object({
-      role: z.enum(["admin", "member"]),
-      assignments: z.array(z.string().max(100)).max(100),
-    })
-    .parse(await request.json());
-  return onShard(await workspaceShard(info.tenant.id), () => transaction(async (db) => {
-    const { rows } = await db.query(
-      "select * from mori_memberships where tenant_id=$1 and user_id=$2 for update",
-      [info.tenant.id, userId],
-    );
-    if (
-      !rows[0] ||
-      rows[0].role === "head" ||
-      (info.role === "admin" &&
-        (rows[0].role !== "member" || body.role !== "member"))
-    )
-      throw new HttpError(403, "You cannot modify this membership.");
-    return saveMember(
-      info.tenant.id,
-      info.actorId,
-      userId,
-      { ...body, name: rows[0].name, email: rows[0].email },
-      db,
-    );
-  }));
-}
-async function saveMember(
-  tenantId: string,
-  actorId: string,
-  userId: string,
-  body: { name: string; email: string; role: string; assignments: string[] },
-  existingDb?: Context["db"],
-) {
-  const run = async (db: Context["db"]) => {
-    await db.query("select pg_advisory_xact_lock(hashtext($1))", [
-      `${tenantId}:${userId}`,
-    ]);
-    const actor = (
-      await db.query(
-        "select role from mori_memberships where tenant_id=$1 and user_id=$2",
-        [tenantId, actorId],
-      )
-    ).rows[0];
-    if (
-      !actor ||
-      !["head", "admin"].includes(actor.role) ||
-      (actor.role === "admin" && body.role !== "member")
-    )
-      throw new HttpError(403, "Administrator access is required.");
-    const prior = (
-      await db.query(
-        "select role from mori_memberships where tenant_id=$1 and user_id=$2",
-        [tenantId, userId],
-      )
-    ).rows[0];
-    if (!existingDb && prior)
-      throw new HttpError(
-        409,
-        "This person is already a teammate. Use Manage access to update their assignments.",
-      );
-    if (
-      prior?.role === "head" ||
-      (actor.role === "admin" && prior?.role === "admin")
-    )
-      throw new HttpError(403, "You cannot modify this membership.");
-    for (const id of body.assignments) {
-      const { rows } = await db.query(
-        "select id from mori_resources where tenant_id=$1 and id=$2",
-        [tenantId, id],
-      );
-      if (!rows[0])
-        throw new HttpError(
-          400,
-          "One of the assigned resources does not belong to this workspace.",
-        );
-    }
-    await recordIdentity(db, userId);
-    await db.query(
-      "insert into mori_memberships (tenant_id,user_id,role,name,email) values ($1,$2,$3,$4,$5) on conflict (tenant_id,user_id) do update set role=excluded.role,name=excluded.name",
-      [tenantId, userId, body.role, body.name, body.email],
-    );
-    await db.query(
-      "delete from mori_assignments where tenant_id=$1 and user_id=$2",
-      [tenantId, userId],
-    );
-    for (const id of new Set(body.assignments))
-      await db.query(
-        "insert into mori_assignments (tenant_id,user_id,resource_id) values ($1,$2,$3)",
-        [tenantId, userId, id],
-      );
-    await audit(db, tenantId, actorId, "member.saved", {
-      user_id: userId,
-      role: body.role,
-    });
-    return { ok: true };
-  };
-  return existingDb ? run(existingDb) : onShard(await workspaceShard(tenantId), () => transaction(run));
 }

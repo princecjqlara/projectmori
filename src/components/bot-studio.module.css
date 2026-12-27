@@ -1,0 +1,36 @@
+.studio, .stack, .block, .card { display:grid; gap:16px; min-width:0; align-content:start; }
+.studio { font-size:14px; }
+.row, .status, .tabs, .footer { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+.row { justify-content:space-between; }
+.row h2 { margin:4px 0; font-size:24px; }
+.status { padding:16px 22px; background:var(--bottle); color:var(--bone); border-radius:var(--radius); }
+.status span { font-size:13px; color:var(--on-dark); }
+.status button { margin-left:auto; }
+.grid { display:grid; grid-template-columns:minmax(0,1.7fr) minmax(245px,1fr); gap:18px; align-items:start; }
+.card { border:1px solid var(--line); padding:22px; background:var(--surface); border-radius:var(--radius); }
+.card h3, .card p { margin:0; }
+.card p { color:var(--muted); font-size:13px; line-height:1.7; }
+.card small { overflow-wrap:anywhere; }
+.card + .card { position:sticky; top:18px; }
+.tabs { gap:4px; padding-bottom:12px; border-bottom:1px solid var(--line); }
+.tabs button { color:var(--muted); border-radius:8px; padding:8px 10px; font-size:13px; }
+.tabs button[aria-pressed="true"], .tabs button:hover { background:var(--mint); color:var(--bottle); }
+.stack { margin:0; border:0; padding:0; }
+.stack > button { justify-self:start; }
+.stack textarea { min-height:84px; }
+.block { padding:15px; background:var(--paper); border-radius:10px; gap:10px; }
+.block p { max-height:168px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
+.block a { text-decoration:underline; }
+.pair { display:grid; gap:12px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.bubble { background:var(--mint); padding:15px; border-radius:2px 16px 16px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; }
+.footer { justify-content:flex-end; border-top:1px solid var(--line); padding-top:16px; position:sticky; bottom:0; background:var(--surface); padding-bottom:10px; }
+.footer span { margin-right:auto; font-size:12px; color:var(--muted); }
+@media(max-width:980px) {
+  .grid { grid-template-columns:1fr; }
+  .card + .card { position:static; }
+}
+@media(max-width:580px) {
+  .card { padding:14px; }
+  .pair { grid-template-columns:1fr; }
+  .status button { margin-left:0; }
+}

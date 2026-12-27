@@ -1,5 +1,12 @@
 import { expect, it } from "vitest";
-import { capacity, selectShard, shardConfig, ShardUnavailable } from "../src/server/shard-limits";
+import { capacity, growthForecast, selectShard, shardConfig, ShardUnavailable } from "../src/server/shard-limits";
+
+it("reports a growth estimate only with positive multi-day history", () => {
+  expect(growthForecast(200,450)).toBeNull();
+  expect(growthForecast(200,450,{bytes:100,days:1})).toBeNull();
+  expect(growthForecast(200,450,{bytes:200,days:5})).toBeNull();
+  expect(growthForecast(200,450,{bytes:100,days:5})).toEqual({daily:20,days:12});
+});
 
 it("uses decimal MB and stops well before the Supabase quota", () => {
   expect(capacity(349_999_999)).toBe("healthy");
@@ -17,6 +24,17 @@ it("routes by physical size and fails closed without room", () => {
   expect(selectShard([b, { ...a, bytes: 100 }]).id).toBe("primary");
   expect(() => selectShard([a])).toThrow(ShardUnavailable);
   expect(() => selectShard([])).toThrow(ShardUnavailable);
+});
+
+it("uses each shard's quota, custom stop and placement setting", () => {
+  const base = { id:"small", bytes:250_000_000, tenants:4 };
+  const larger = { id:"large", bytes:600_000_000, tenants:6, quota:2_000_000_000 };
+  expect(selectShard([base,larger])).toBe(larger);
+  expect(selectShard([base,{...larger,accept_new:false}])).toBe(base);
+  expect(capacity(700_000_000,1_000_000_000)).toBe("warning");
+  expect(capacity(810_000_000,1_000_000_000)).toBe("existing only");
+  expect(capacity(700_000_000,1_000_000_000,650_000_000)).toBe("writes paused");
+  expect(() => capacity(1,1_000_000_000,1_000_000_000)).toThrow(ShardUnavailable);
 });
 
 it("rejects unsafe endpoints, duplicates and invalid JSON without leaking credentials", () => {

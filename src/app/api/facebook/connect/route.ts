@@ -1,16 +1,13 @@
 import { NextResponse } from "next/server";
 import { randomBytes } from "node:crypto";
-import { withTenant, apiError, HttpError } from "@/server/auth";
+import { apiError, HttpError } from "@/server/auth";
+import { facebookActor } from "@/server/facebook-access";
 import { encrypt } from "@/server/crypto";
 import { graphVersion } from "@/server/facebook";
 import { facebookConfiguration, facebookPagePermissions, facebookNonceCookie, facebookCallbackPath } from "@/server/facebook-oauth";
 export async function POST(request: Request) {
   try {
-    const info = await withTenant(
-      request,
-      async (ctx) => ({ tenantId: ctx.tenant.id, userId: ctx.userId }),
-      ["head", "admin"],
-    );
+    const info = await facebookActor(request);
     const { origin, redirectUri } = facebookConfiguration();
     const requestOrigin = request.headers.get("origin") || new URL(request.url).origin;
     if (requestOrigin !== origin) throw new HttpError(409,

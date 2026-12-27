@@ -44,10 +44,13 @@ async function main() {
               and end_time<now()-interval '7 days';
           end if;
           if not exists(select 1 from public.mori_webhook_events where status='pending')
+            and not exists(select 1 from mori_private.webhook_backlog where retry_at<=now())
             and not exists(select 1 from public.mori_touchpoints p join public.mori_tenants t on t.id=p.tenant_id
-                           where p.status='scheduled' and p.scheduled_at<=now() and t.bot_enabled)
+                           join public.mori_contacts c on c.tenant_id=p.tenant_id and c.id=p.contact_id
+                           join mori_private.page_bots b on b.tenant_id=c.tenant_id and b.page_id=c.page_id
+                           where p.status='scheduled' and p.scheduled_at<=now() and b.enabled and t.archived_at is null)
             and not exists(select 1 from public.mori_tenants t join public.mori_resources r on r.tenant_id=t.id
-                           where (t.bot_enabled or t.automation_enabled) and r.type='ad_account' and r.status='connected'
+                           where t.archived_at is null and (t.bot_enabled or t.automation_enabled) and r.type='ad_account' and r.status='connected'
                            and not exists(select 1 from public.mori_audit a where a.tenant_id=t.id
                              and a.action in ('facebook.sync_tick','facebook.sync_failed')
                              and a.created_at>=now()-interval '1 hour'))

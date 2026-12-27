@@ -33,7 +33,9 @@ export async function POST(request: Request) {
   catch { return new Response("Invalid JSON", { status: 400 }); }
   if (!payload || typeof payload !== "object")
     return new Response("Invalid event", { status: 400 });
-  if (payload.object === "page" && (!Array.isArray(payload.entry) || payload.entry.some((entry: unknown) => !entry || typeof entry !== "object")))
+  if (payload.object === "page" && (!Array.isArray(payload.entry) || payload.entry.some((entry: unknown) =>
+    !entry || typeof entry !== "object" || !("id" in entry) || typeof entry.id !== "string" ||
+    !entry.id.length || entry.id.length > 255)))
     return new Response("Invalid Page event", { status: 400 });
   try {
     if (payload.object !== "page")

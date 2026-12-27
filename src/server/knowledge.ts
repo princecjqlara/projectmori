@@ -2,6 +2,8 @@ import type { DB } from "./db";
 import { businessAnswers, businessProfileSchema } from "@/lib/business";
 import type { Tenant } from "@/lib/types";
 import { decide, chosen, yes } from "./jev";
+import { recordUsage, withUsage } from "./ai-usage";
+import type { BotConfig } from "@/lib/bot-studio";
 
 const DEFAULT_MAX_CHUNKS = 512;
 const MAX_CONFIGURED_CHUNKS = 1000;
@@ -78,7 +80,7 @@ export async function extractKnowledge(file: File) {
     );
   return chunkText(text);
 }
-export async function embed(text: string): Promise<number[] | null> {
+export async function embed(text: string, tenantId?: string): Promise<number[] | null> {
   if (!process.env.EMBEDDING_API_KEY) return null;
   const response = await fetch(
     process.env.EMBEDDING_API_URL || "https://api.openai.com/v1/embeddings",
@@ -98,6 +100,8 @@ export async function embed(text: string): Promise<number[] | null> {
   );
   if (!response.ok) throw new Error("Embedding provider failed.");
   const json = await response.json();
+  await recordUsage("embeddings", process.env.EMBEDDING_MODEL || "text-embedding-3-small", json,
+    tenantId ? { tenant:tenantId, purpose:"indexing" } : undefined);
   const vector = json.data?.[0]?.embedding;
   if (
     !Array.isArray(vector) ||
@@ -107,10 +111,11 @@ export async function embed(text: string): Promise<number[] | null> {
     throw new Error("Expected a 1536-dimensional embedding.");
   return vector;
 }
-export async function retrieve(db: DB, tenantId: string, query: string) {
+export async function retrieve(db: DB, tenantId: string, query: string, documents?: string[]) {
+  if (documents?.length === 0) return [];
   const { rows: lexical } = await db.query(
-    "select c.id,c.content,d.name,ts_rank_cd(c.search,websearch_to_tsquery('simple',$2)) as rank from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and d.status='ready' and c.search @@ websearch_to_tsquery('simple',$2) order by rank desc limit 12",
-    [tenantId, query.slice(0, 2000)],
+    "select c.id,c.content,d.name,ts_rank_cd(c.search,websearch_to_tsquery('simple',$2)) as rank from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and ($3::uuid[] is null or d.id=any($3)) and d.status='ready' and c.search @@ websearch_to_tsquery('simple',$2) order by rank desc limit 12",
+    [tenantId, query.slice(0, 2000), documents ?? null],
   );
   if (!lexical.length) {
     const stop = new Set([
@@ -140,8 +145,8 @@ export async function retrieve(db: DB, tenantId: string, query: string) {
       .slice(0, 20);
     if (tokens.length) {
       const fallback = await db.query(
-        "select c.id,c.content,d.name,ts_rank_cd(c.search,to_tsquery('simple',$2)) as rank from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and d.status='ready' and c.search @@ to_tsquery('simple',$2) order by rank desc limit 12",
-        [tenantId, tokens.join(" | ")],
+        "select c.id,c.content,d.name,ts_rank_cd(c.search,to_tsquery('simple',$2)) as rank from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and ($3::uuid[] is null or d.id=any($3)) and d.status='ready' and c.search @@ to_tsquery('simple',$2) order by rank desc limit 12",
+        [tenantId, tokens.join(" | "), documents ?? null],
       );
       lexical.push(...fallback.rows);
     }
@@ -149,8 +154,8 @@ export async function retrieve(db: DB, tenantId: string, query: string) {
   const vector = await embed(query.slice(0, 6000));
   if (!vector) return lexical.slice(0, 6);
   const { rows: semantic } = await db.query(
-    "select c.id,c.content,d.name from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and d.status='ready' and c.embedding is not null order by c.embedding operator(extensions.<=>) $2::extensions.vector limit 12",
-    [tenantId, JSON.stringify(vector)],
+    "select c.id,c.content,d.name from mori_chunks c join mori_documents d on d.id=c.document_id and d.tenant_id=c.tenant_id where c.tenant_id=$1 and ($3::uuid[] is null or d.id=any($3)) and d.status='ready' and c.embedding is not null order by c.embedding operator(extensions.<=>) $2::extensions.vector limit 12",
+    [tenantId, JSON.stringify(vector), documents ?? null],
   );
   const merged = new Map<
     string,
@@ -173,18 +178,32 @@ export async function answerKnowledge(
   db: DB,
   tenantId: string,
   question: string,
-  tenant?: Pick<Tenant, "id" | "business_profile" | "currency">,
+  tenant?: Pick<Tenant, "id" | "business_profile" | "currency"> & { studio?: BotConfig },
 ) {
+  if (!tenant?.studio) return withUsage({tenant:tenantId, purpose:"knowledge"},
+    () => selectAnswer(db, tenantId, question, tenant));
+  return selectAnswer(db, tenantId, question, tenant);
+}
+async function selectAnswer(
+  db: DB, tenantId: string, question: string,
+  tenant?: Pick<Tenant, "id" | "business_profile" | "currency"> & { studio?: BotConfig },
+) {
+  const studio = tenant?.studio;
+  // Published answers are snapshots. Only previously attached media IDs may
+  // resolve against the library, never arbitrary URLs in a submitted draft.
   const { rows } = await db.query(
-    "select id,question,answer,media_url,media_type from mori_faqs where tenant_id=$1 and active=true order by question limit 100",
-    [tenantId],
+    "select id,question,answer,media_url,media_type from mori_faqs where tenant_id=$1 and active=true and ($2::uuid[] is null or id=any($2)) order by question limit 100",
+    [tenantId, studio?.answers.flatMap(a => a.faqId ? [a.faqId] : []) ?? null],
   );
-  const faqs = [...rows];
+  const faqs = studio ? studio.answers.map(a => {
+    const media = rows.find(r => r.id === a.faqId && r.answer === a.answer && r.question === a.question);
+    return { ...a, media_url:media?.media_url, media_type:media?.media_type };
+  }) : [...rows];
   if (tenant?.id === tenantId && tenant.business_profile?.approved) {
     const profile = businessProfileSchema.safeParse(tenant.business_profile);
     if (profile.success) faqs.push(...businessAnswers(profile.data, tenant.currency));
   }
-  const chunks = await retrieve(db, tenantId, question);
+  const chunks = await retrieve(db, tenantId, question, studio?.documents);
   const options: Record<string, string> = {
     none: "No option directly and fully answers the customer question.",
   };
