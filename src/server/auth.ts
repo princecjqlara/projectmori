@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { checkWritable, workspaceShard } from "./workspace-shards";
 import { ShardUnavailable } from "./shard-limits";
-import { onShard, transaction, type DB } from "./db";
+import { pool, onShard, transaction, type DB } from "./db";
 import type { Role, Tenant } from "@/lib/types";
 export class HttpError extends Error {
   constructor(
@@ -25,6 +25,8 @@ export async function getUser(request: Request) {
   const { data, error } = await adminSupabase().auth.getUser(token);
   if (error || !data.user)
     throw new HttpError(401, "Your session has expired. Please sign in again.");
+  const blocked=await pool.query("select 1 from mori_private.employees where user_id=$1 and suspended_at is not null",[data.user.id]);
+  if(blocked.rowCount) throw new HttpError(403,"Team access suspended.");
   return data.user;
 }
 export type Context = { db: DB; tenant: Tenant; userId: string; role: Role };
@@ -32,11 +34,13 @@ export async function withTenant<T>(
   request: Request,
   handler: (ctx: Context) => Promise<T>,
   roles?: Role[],
+  mode: "atomic" | "short" = "atomic",
 ) {
   const user = await getUser(request);
   const tenantId = z.uuid().parse(request.headers.get("x-tenant-id"));
   const shard = await workspaceShard(tenantId);
-  return onShard(shard, () => transaction(async (db) => {
+  return onShard(shard, async () => {
+    const authorize = async (db: DB): Promise<Context> => {
     const { rows } = await db.query(
       "select t.*,m.role from mori_tenants t join mori_memberships m on m.tenant_id=t.id where t.id=$1 and m.user_id=$2 and t.archived_at is null",
       [tenantId, user.id],
@@ -49,13 +53,22 @@ export async function withTenant<T>(
         "You do not have permission for this action.",
       );
     if (!["GET", "HEAD", "DELETE"].includes(request.method)) await checkWritable(db);
-    return handler({
+    return {
       db,
       tenant: rows[0],
       userId: user.id,
       role: rows[0].role,
-    });
-  }, user.id, request.method === "GET"));
+    };
+    };
+    const read = request.method === "GET";
+    if (mode === "atomic") return transaction(async db => handler(await authorize(db)), user.id, read);
+    // For remote I/O, never keep a checked-out connection across the operation.
+    // Each SQL statement runs under the same identity with fresh RLS checks.
+    const ctx = await transaction(authorize, user.id, read);
+    ctx.db = { query: ((sql: string, params?: unknown[]) =>
+      transaction(db => db.query(sql, params), user.id, read)) as DB["query"] };
+    return handler(ctx);
+  });
 }
 export function apiError(error: unknown) {
   if (error instanceof Error && "code" in error &&

@@ -13,7 +13,7 @@ async function verifyIdentity(shard: Shard) {
     verifiedBackupAt: storage.verified_backup_at as string | null };
 }
 
-async function observeStorage(shard: Shard) {
+export async function observeStorage(shard: Shard) {
   await verifyIdentity(shard);
   try {
     await shard.pool.query(`insert into mori_private.storage_samples(bytes)
@@ -245,7 +245,7 @@ export async function queueWebhook(id: string, payload: PageEvent) {
   }
 }
 
-export async function flushWebhookBacklog() {
+export async function flushWebhookBacklog(deadline=Infinity) {
   const primary = shards[0].pool;
   await primary.query("delete from mori_private.facebook_candidates where expires_at<=now()");
   const { rows } = await primary.query(
@@ -253,6 +253,7 @@ export async function flushWebhookBacklog() {
       where retry_at<=now() order by retry_at limit 20`,
   );
   for (const job of rows) {
+    if(Date.now()>=deadline)break;
     try {
       const payload = JSON.parse(decrypt(job.payload_encrypted)) as PageEvent;
       const groups = await resolveDelivery(payload);

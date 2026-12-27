@@ -3,7 +3,8 @@ import type { DB } from "./db";
 import { contactBucket } from "./contact-shards";
 
 // Keep the caller's connection, role and locks for the entire operation.
-// Contacts stay with the workspace. The bucket is only a logical identifier.
+// Contacts stay with the workspace. The contact UUID prunes the PostgreSQL partitions.
+// The stable logical bucket remains part of the offline replay format.
 export function contactStore(db: DB, tenantId: string, contactId: string) {
   const bucket = contactBucket(tenantId, contactId);
   return {

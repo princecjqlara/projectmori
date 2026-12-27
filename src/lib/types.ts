@@ -157,6 +157,8 @@ export type AuditEvent = {
   created_at: string;
 };
 export type Snapshot = {
+  mode?: string;
+  revision?: string;
   page_fields?: Record<string, IntakeField[]>;
   tenant: Tenant;
   contacts: Contact[];

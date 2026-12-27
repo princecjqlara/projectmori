@@ -1,5 +1,6 @@
+import { providerTimeout } from "./deadline";
 import { z } from "zod";
-import { recordUsage } from "./ai-usage";
+import { meteredRequest } from "./ai-usage";
 export type Question =
   | { type: "noul"; instructions: string; criteria?: unknown }
   | { type: "choice"; instructions: string; criteria: Record<string, string> };
@@ -46,7 +47,8 @@ export async function decide(
 ) {
   const config = jevConfiguration();
   if (!config.apiKey) return null;
-  const response = await fetch(config.url, {
+  const payload = await meteredRequest(config.provider,config.model,async()=>{
+    const response = await fetch(config.url, {
     method: "POST",
     redirect: "error",
     headers: {
@@ -64,11 +66,11 @@ export async function decide(
       state,
       questions,
     }),
-    signal: AbortSignal.timeout(15000),
+    signal: providerTimeout(15000),
   });
   if (!response.ok) throw new Error(`JEV_HTTP_${response.status}`);
-  const payload = await response.json();
-  await recordUsage(config.provider, config.model, payload);
+    return response.json();
+  });
   const result = z
     .object({ answers: z.record(z.string(), Answer) })
     .parse(payload);

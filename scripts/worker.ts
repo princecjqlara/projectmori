@@ -16,7 +16,7 @@ async function main() {
   while (!stopping) {
     try {
       const r = await runTick();
-      if ("shards" in r || ("events" in r && (r.events || r.sent))) console.log("Processed:", r);
+      if ("shards" in r || ("events" in r && r.events)) console.log("Processed:", r);
     } catch {
       console.error("Worker connection failed. Check npm run doctor.");
     }

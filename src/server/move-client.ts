@@ -11,7 +11,7 @@ const tables = [
   "public.mori_faqs", "public.mori_touchpoints", "public.mori_audit",
   "public.mori_referrals", "public.mori_sync_idempotency", "public.mori_sync_changes",
   "mori_private.page_bots", "mori_private.bot_versions", "mori_private.bot_posts",
-  "mori_private.ai_usage_events", "mori_private.onboarding",
+  "mori_private.ai_usage_events", "mori_private.onboarding", "mori_private.ad_observations", "mori_private.ad_sync_state", "mori_private.index_jobs",
 ];
 
 async function fingerprint(db: DB, table: string, key: string, id: string) {
@@ -65,7 +65,8 @@ export async function moveClient(id: string, targetId: string, apply = false) {
   if ((await target.pool.query("select 1 from mori_tenants where id=$1",[id])).rowCount)
     throw new Error("Destination already has a copy.");
   if ((await source.pool.query(`select 1 from mori_webhook_events
-    where status in ('pending','processing') limit 1`)).rowCount ||
+    where status in ('pending','processing') union all select 1 from mori_private.reply_jobs
+    where tenant_id=$1 and status in ('pending','processing') limit 1`,[id])).rowCount ||
     (await primary.query("select 1 from mori_private.webhook_backlog where tenant_id=$1",[id])).rowCount)
     throw new Error("Drain pending events before moving.");
   const report = { from: source.id, to: target.id, apply, rows: 0 };
@@ -90,7 +91,7 @@ export async function moveClient(id: string, targetId: string, apply = false) {
       const derived = await dst.query(
         `select tgrelid::regclass::text as rel,quote_ident(tgname) as name from pg_trigger
          where tgrelid=any($1::regclass[]) and not tgisinternal and tgenabled='O'
-         and tgname<>'mori_guard_growth' order by tgrelid`,[tables],
+         and tgname not in ('mori_guard_growth','mori_identity') order by tgrelid`,[tables],
       );
       for (const t of derived.rows) await dst.query("alter table "+t.rel+" disable trigger "+t.name);
       if (target.id !== "primary") {

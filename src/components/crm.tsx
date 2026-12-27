@@ -64,20 +64,25 @@ function contactFields(data: Snapshot, contact: Contact): IntakeField[] {
 }
 
 export function ContactsView({ onAdd }: { onAdd: () => void }) {
-  const { data, openContact, userId, mutate, notify, busy } = useApp();
+  const { data, openContact, request, mutate, notify, busy } = useApp();
   const [ownership,setOwnership]=useState("all");
   const [search, setSearch] = useState(""),
     [stage, setStage] = useState("all"),
     [page, setPage] = useState("all");
-  const list = data.contacts.filter(
-    (c) =>
-      (ownership==="all" || (ownership==="shared" ? c.shared_with?.includes(userId) : c.assigned_to===userId)) &&
-      (stage === "all" || c.stage === stage) &&
-      (page === "all" || c.page_id === page) &&
-      `${c.name} ${c.email || ""} ${c.phone || ""} ${c.tags?.join(" ") || ""}`
-        .toLowerCase()
-        .includes(search.toLowerCase()),
-  );
+  const query=new URLSearchParams({q:search.slice(0,200),stage,page,owner:ownership}).toString();
+  const [nav,setNav]=useState({query:"",stack:[] as string[]});
+  const stack=nav.query===query?nav.stack:[];
+  const url="directory?"+query+"&after="+(stack.at(-1)??"");
+  const [result,setResult]=useState<{url:string;contacts:Contact[];orders:Snapshot["orders"];next:string|null}|null>(null);
+  const [failure,setFailure]=useState("");
+  useEffect(()=>{
+    const controller=new AbortController();
+    const timer=setTimeout(()=>void request(url,{signal:controller.signal})
+      .then(value=>{if(!controller.signal.aborted){setFailure("");setResult({...value,url});}})
+      .catch(e=>{if(!controller.signal.aborted){setResult(null);setFailure(e.message);}}),150);
+    return ()=>{controller.abort();clearTimeout(timer);};
+  },[request,url,data.revision]);
+  const list=result?.url===url?result.contacts:[];
   return (
     <>
       <div className="page-heading">
@@ -86,7 +91,7 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
           <h1>Every connection, remembered.</h1>
           <p>A little context makes every conversation more personal.</p>
         </div>
-        {data.contacts.some(c=>c.source==="messenger" && c.name.startsWith("Messenger user ·")) &&
+        {list.some(c=>c.source==="messenger" && c.name.startsWith("Messenger user ·")) &&
           <Button disabled={busy} onClick={()=>void mutate("POST","contact-tools",{action:"refresh"})
             .then(({checked,found})=>notify(checked ? "Found "+found+" of "+checked+" eligible profiles. Facebook may limit access." : "No more eligible profiles today."))
             .catch(()=>{})}>Look up names</Button>}
@@ -132,7 +137,9 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
         <Select value={ownership} aria-label="Filter by teammate" onChange={e=>setOwnership(e.target.value)}>
           <option value="all">All teammates</option><option value="mine">Assigned to me</option><option value="shared">Shared with me</option>
         </Select>
-        <span className="muted">{list.length} contacts</span>
+        <span className="muted">Page {stack.length+1} · {list.length} contacts</span>
+        <Button disabled={!stack.length} onClick={()=>setNav({query,stack:stack.slice(0,-1)})}>Previous</Button>
+        <Button disabled={result?.url!==url || !result.next} onClick={()=>result?.next && setNav({query,stack:[...stack,result.next]})}>Next</Button>
       </div>
       <section className="panel">
         <div className="table-scroll">
@@ -150,7 +157,7 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
             </thead>
             <tbody>
               {list.map((c) => {
-                const value = data.orders
+                const value = (result?.orders??[])
                   .filter((o) => o.contact_id === c.id && o.status === "paid")
                   .reduce((n, o) => n + o.amount_minor, 0);
                 return (
@@ -223,7 +230,7 @@ export function ContactsView({ onAdd }: { onAdd: () => void }) {
             </tbody>
           </table>
         </div>
-        {!list.length && (
+        {failure?<p role="alert">{failure}</p>:result?.url!==url?<p>Loading contacts…</p>:!list.length && (
           <Empty
             title="Your people, all in one place"
             description="Add a contact or connect a Facebook Page to start."
@@ -1343,18 +1350,41 @@ export function InboxView() {
 }
 function MessageThread({
   contact,
-  messages,
+  messages: initialMessages,
 }: {
   contact: Contact;
   messages: Message[];
 }) {
-  const { data } = useApp();
+  const { data, request, notify } = useApp();
+  const [history,setHistory]=useState<{id:string;messages:Message[];more:boolean}>();
+  const [loading,setLoading]=useState(false);
+  useEffect(()=>{
+    const controller=new AbortController();
+    request("contacts/"+contact.id+"/history",{signal:controller.signal})
+      .then(value=>{if(!controller.signal.aborted)setHistory({id:contact.id,...value});})
+      .catch(e=>{if(!controller.signal.aborted)notify(e.message,"error");});
+    return ()=>controller.abort();
+  },[contact.id,request,data.revision,notify]);
+  const messages=history?.id===contact.id?history.messages:initialMessages;
   const ref = useRef<HTMLDivElement>(null);
+  const prepending=useRef(0);
+  async function older(){
+    if(!history || !messages.length || loading) return;
+    setLoading(true);
+    try{
+      const value=await request("contacts/"+contact.id+"/history?before="+messages[0].id);
+      prepending.current=ref.current?.scrollHeight??0;
+      setHistory(prev=>prev===history?{...prev,messages:[...value.messages,...prev.messages],more:value.more}:prev);
+    }catch(e){notify(e instanceof Error?e.message:"Cannot load messages.","error");}
+    finally{setLoading(false);}
+  }
   useEffect(() => {
-    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight-prepending.current;
+    prepending.current=0;
   }, [messages.length, contact.id]);
   return (
     <div className="message-thread" ref={ref}>
+      {history?.id===contact.id && history.more && <Button disabled={loading} onClick={()=>void older()}>Earlier messages</Button>}
       {messages.length ? (
         <>
           <div className="conversation-start">

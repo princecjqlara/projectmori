@@ -14,14 +14,16 @@ import { findEmployee, type Employee } from "./agency-access";
 const name = z.string().trim().min(2).max(100);
 const email = z.email().max(254).toLowerCase();
 const actions = z.discriminatedUnion("action", [
-  z.strictObject({ action:z.literal("create"), name }),
+  z.strictObject({ action:z.literal("create"),name,operation:z.uuid().optional() }),
   z.strictObject({ action:z.literal("employee"), name,email,role:z.enum(["member","admin"]),leaderId:z.uuid().nullable() }),
   z.strictObject({ action:z.literal("invite"), name,email }),
   z.strictObject({ action:z.literal("assign"), userId:z.uuid(), resources:z.array(z.string().min(1).max(100)).max(500), revoke:z.boolean() }),
+  z.strictObject({ action:z.literal("suspend"),userId:z.uuid(),suspended:z.boolean() }),
+  z.strictObject({ action:z.literal("removeClient"),userId:z.uuid() }),
   z.strictObject({ action:z.literal("archive"), id:z.uuid(), archived:z.boolean() }),
   z.strictObject({ action:z.literal("onboard"), details:onboardingSchema,submit:z.boolean(),revision:z.int().nonnegative() }),
   z.strictObject({ action:z.literal("plan"), plan:name, amount_minor:z.int().min(0).max(100000000000),
-    state:z.enum(["trial","active","paused","cancelled"]), date:z.iso.date(), allowance:z.int().positive().nullable(),
+    state:z.enum(["trial","active","paused","cancelled"]), date:z.iso.date(), allowance:z.int().positive().nullable(),cost_limit_usd:z.number().positive().max(1000000).nullable().optional(),
     grace_days:z.int().min(0).max(31) }),
   z.strictObject({ action:z.literal("payment"), reference:z.string().trim().min(1).max(100), amount_minor:z.int().positive().max(100000000000) }),
 ]);
@@ -59,13 +61,20 @@ async function scoped<T>(id:string,userId:string,employee:Employee|null,
   }));
 }
 
-async function provision(employee: Employee, businessName:string) {
-  const id = randomUUID();
-  const team = (await pool.query<Employee>(`select * from mori_private.employees where org_id=$1
+async function provision(employee: Employee, businessName:string, operation:string=randomUUID()) {
+  const {rows:[op]}=await pool.query(`insert into mori_private.client_operations as o(id,actor,tenant_id,business_name)
+    values ($1,$2,$3,$4) on conflict(id) do update set actor=excluded.actor
+    where o.actor=excluded.actor and o.business_name=excluded.business_name returning tenant_id,completed_at`,
+    [operation,employee.user_id,randomUUID(),businessName]);
+  if(!op) throw new HttpError(409,"Client request already used.");
+  const id=op.tenant_id;
+  if(op.completed_at)return {id};
+  const existing=await pool.query("select 1 from mori_private.tenant_routes where tenant_id=$1",[id]);
+  const team = (await pool.query<Employee>(`select * from mori_private.employees where org_id=$1 and suspended_at is null
     and (role='head' or user_id=$2 or user_id=$3)`,[employee.org_id,employee.user_id,employee.leader_id])).rows;
   if (!team.some(p=>p.role==="head")) deny();
   // Keep an interrupted provision inaccessible until directory and plan exist.
-  await createWorkspace(employee.user_id,async db=>{
+  if(!existing.rowCount) await createWorkspace(employee.user_id,async db=>{
     await db.query(`insert into mori_tenants(id,name,intake_fields,followup_templates,archived_at)
       values ($1,$2,$3,$4,now())`, [id,businessName,JSON.stringify(DEFAULT_FIELDS),JSON.stringify(DEFAULT_FOLLOWUPS)]);
     for (const person of team) {
@@ -76,17 +85,20 @@ async function provision(employee: Employee, businessName:string) {
     await audit(db,id,employee.user_id,"client.created");
     return {id};
   });
+  await refreshMembershipRoutes(id);
   await central(async db=>{
-    await db.query("insert into mori_private.clients(tenant_id,org_id,name,created_by) values ($1,$2,$3,$4)",
+    if((await db.query("select completed_at from mori_private.client_operations where id=$1 for update",[operation])).rows[0].completed_at)return;
+    await db.query("insert into mori_private.clients(tenant_id,org_id,name,created_by) values ($1,$2,$3,$4) on conflict(tenant_id) do nothing",
       [id,employee.org_id,businessName,employee.user_id]);
     await db.query(`insert into mori_private.subscriptions
       (tenant_id,plan,currency,amount_minor,state,started_at,period_start,period_end)
-      values ($1,'Pending activation','PHP',0,'pending',now(),now(),now()+interval '1 month')`, [id]);
+      values ($1,'Pending activation','PHP',0,'pending',now(),now(),now()+interval '1 month') on conflict(tenant_id) do nothing`, [id]);
     await activity(db,employee,"client.created",id);
   });
   await onShard(await workspaceShard(id),()=>transaction(async db=>{
     await db.query("update mori_tenants set archived_at=null where id=$1",[id]);
   }));
+  await pool.query("update mori_private.client_operations set completed_at=now() where id=$1",[operation]);
   return {id};
 }
 
@@ -145,6 +157,7 @@ async function assign(db:DB, scope:Scope, employee:Employee, target:Employee,
     where other.tenant_id=$1 and other.user_id=$3 and other.resource_id=a.resource_id)`,
     [...args,employee.user_id])).rowCount) deny();
   if (body.revoke) {
+    await db.query("update mori_contacts set assigned_to=null where tenant_id=$1 and assigned_to=$2",args);
     await db.query("delete from mori_memberships where tenant_id=$1 and user_id=$2",args);
   } else {
     await recordIdentity(db,target.user_id);
@@ -162,13 +175,13 @@ async function billing(employee:Employee, scope:Scope, body:Extract<Action,{acti
     if (body.action==="plan") {
       const {start,end} = monthlyPeriod(body.date,scope.timezone);
       await db.query(`insert into mori_private.subscriptions as s
-        (tenant_id,plan,currency,amount_minor,allowance,state,started_at,period_start,period_end,grace_days)
-        values ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9) on conflict (tenant_id) do update set
+        (tenant_id,plan,currency,amount_minor,allowance,state,started_at,period_start,period_end,grace_days,cost_limit_usd)
+        values ($1,$2,$3,$4,$5,$6,$7,$7,$8,$9,$10) on conflict (tenant_id) do update set
         plan=excluded.plan, currency=excluded.currency,amount_minor=excluded.amount_minor,
-        allowance=excluded.allowance,state=excluded.state,grace_days=excluded.grace_days,
+        allowance=excluded.allowance,cost_limit_usd=excluded.cost_limit_usd,state=excluded.state,grace_days=excluded.grace_days,
         started_at=case when s.state='pending' then excluded.period_start else least(s.started_at,excluded.period_start) end,
         period_start=excluded.period_start,period_end=excluded.period_end`,
-      [scope.id,body.plan,scope.currency,body.amount_minor,body.allowance,body.state,start,end,body.grace_days]);
+      [scope.id,body.plan,scope.currency,body.amount_minor,body.allowance,body.state,start,end,body.grace_days,body.cost_limit_usd??null]);
     } else {
       const result = await db.query(`insert into mori_private.subscription_payments
         (tenant_id,period_start,reference,amount_minor,currency,actor_id)
@@ -185,8 +198,29 @@ export async function agencyAction(request:Request) {
   const {id:userId}=await getUser(request);
   const actor = await findEmployee(userId);
   const body = actions.parse(await request.json());
-  if (body.action==="create") return provision(actor ?? deny(),body.name);
+  if (body.action==="create") return provision(actor ?? deny(),body.name,body.operation);
   if (body.action==="employee") return inviteEmployee(actor ?? deny(),body);
+  if(body.action==="suspend"){
+    if(!actor || actor.role!=="head" || actor.user_id===body.userId) deny();
+    const changed=await pool.query(`update mori_private.employees set suspended_at=now()
+      where user_id=$1 and org_id=$2 and role<>'head' and ($3 or suspended_at is not null) returning user_id`,[body.userId,actor.org_id,body.suspended]);
+    if(!changed.rowCount) deny();
+    // Block the login on the primary before removing all grants, even on retry.
+    {
+      await pool.query("delete from mori_private.facebook_candidates where user_id=$1",[body.userId]);
+      const clients=await pool.query("select tenant_id from mori_private.clients where org_id=$1",[actor.org_id]);
+      for(const {tenant_id:id} of clients.rows){
+        await onShard(await workspaceShard(id),()=>transaction(async db=>{
+          await db.query("update mori_contacts set assigned_to=null where tenant_id=$1 and assigned_to=$2",[id,body.userId]);
+          await db.query("delete from mori_memberships where tenant_id=$1 and user_id=$2 and role in ('admin','member')",[id,body.userId]);
+        }));
+        await refreshMembershipRoutes(id);
+      }
+    }
+    if(!body.suspended) await pool.query("update mori_private.employees set suspended_at=null where user_id=$1 and org_id=$2 and role<>'head'",[body.userId,actor.org_id]);
+    await activity(pool,actor,body.suspended?"employee.suspended":"employee.restored");
+    return {ok:true};
+  }
   const id = body.action==="archive" ? body.id : z.uuid().parse(request.headers.get("x-tenant-id"));
 
   if (body.action==="onboard") {
@@ -206,6 +240,16 @@ export async function agencyAction(request:Request) {
     return {ok:true};
   }
   if (!actor) deny();
+  if(body.action==="removeClient"){
+    if(actor.role==="member")deny();
+    await scoped(id,userId,actor,async db=>{
+      const removed=await db.query("delete from mori_memberships where tenant_id=$1 and user_id=$2 and role='client'",[id,body.userId]);
+      if(!removed.rowCount) deny();
+      await audit(db,id,userId,"client.login_removed",{user_id:body.userId});
+    });
+    await refreshMembershipRoutes(id);
+    return {ok:true};
+  }
   if (body.action==="archive") {
     if (actor.role==="member" || (!body.archived && actor.role!=="head")) deny();
     await scoped(id,userId,actor,async db=>{
@@ -218,7 +262,7 @@ export async function agencyAction(request:Request) {
   if (body.action==="invite") {
     await scoped(id,userId,actor,async()=>true);
     const person = await identity(body.email,body.name);
-    if (await findEmployee(person.id)) deny();
+    if ((await pool.query("select 1 from mori_private.employees where user_id=$1",[person.id])).rowCount) deny();
     if (!person.invited && (await listWorkspaces(person.id)).length)
       throw new HttpError(409,"This login already belongs to a business.");
     await scoped(id,userId,actor,async db=>{
@@ -256,7 +300,7 @@ export async function agencyOverview(request:Request):Promise<AgencyView> {
       where c.org_id=$1 and ($2::uuid[] is null or (c.tenant_id=any($2) and c.archived_at is null))
       order by c.archived_at nulls first,c.created_at desc`, [employee.org_id,allowed])).rows;
     if (employee.role!=="member") view.employees=(await pool.query(`
-      select user_id,org_id,role,name,email,leader_id from mori_private.employees where org_id=$1
+      select user_id,org_id,role,name,email,leader_id,suspended_at from mori_private.employees where org_id=$1
         and ($2='head' or leader_id=$3) order by name`,
       [employee.org_id,employee.role,userId])).rows;
   }
@@ -295,7 +339,7 @@ export async function agencyOverview(request:Request):Promise<AgencyView> {
       [id,ids,usageStart,usageEnd,scope.role!=="client",["client","head"].includes(scope.role),scope.timezone])).rows;
     return {...scope,details:onboardingSchema.parse(onboarding?.details??{profile:{}}),
       revision:onboarding?.revision??0,submitted_at:onboarding?.submitted_at??null,
-      members,resources,subscription,payments:[],usage,usageStart,usageEnd};
+      members,resources,subscription:scope.role==="client" && subscription ? {...subscription,cost_limit_usd:null}:subscription,payments:[],usage,usageStart,usageEnd};
   });
   if (view.current.role!=="member") view.current.payments=(await pool.query(`select reference,amount_minor,currency,paid_at,period_start
     from mori_private.subscription_payments where tenant_id=$1 order by paid_at desc`,[id])).rows;

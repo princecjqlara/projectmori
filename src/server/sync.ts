@@ -24,16 +24,16 @@ type Insight = {
   impressions?: string;
   clicks?: string;
 };
-export async function syncAds(tenant: Tenant, actorId: string | null) {
+export async function syncAds(tenant: Tenant, actorId: string | null, accountId?:string) {
   const pool = currentPool();
   const { rows: accounts } = await pool.query<Account>(
     `select id,token_encrypted,currency,timezone from mori_resources r
-     where tenant_id=$1 and type='ad_account' and status='connected' and
+     where tenant_id=$1 and ($3::text is null or r.id=$3) and type='ad_account' and status='connected' and
        ($2::uuid is null or exists (
          select from mori_memberships m where m.tenant_id=r.tenant_id and m.user_id=$2
            and (m.role='head' or (m.role='admin' and exists (
              select from mori_assignments a where a.tenant_id=r.tenant_id and a.user_id=$2 and a.resource_id=r.id)))))`,
-    [tenant.id,actorId],
+    [tenant.id,actorId,accountId??null],
   );
   let adCount = 0,
     days = 0;
@@ -55,19 +55,23 @@ export async function syncAds(tenant: Tenant, actorId: string | null) {
         "id,name,effective_status,creative{name,thumbnail_url},adset{daily_budget}",
     });
     const today = DateTime.now().setZone(tenant.timezone);
-    const insights = await graphPages<Insight>(
-      `${account.id}/insights`,
-      token,
-      {
-        fields: "ad_id,date_start,spend,impressions,clicks",
-        level: "ad",
-        time_increment: "1",
-        time_range: JSON.stringify({
-          since: today.minus({ days: 90 }).toISODate(),
-          until: today.toISODate(),
-        }),
-      },
-    );
+    const {rows:[state]}=await pool.query("select oldest_day from mori_private.ad_sync_state where tenant_id=$1 and account_id=$2",[tenant.id,account.id]);
+    const range=(since:string,until:string)=>graphPages<Insight>(account.id+"/insights",token,{
+      fields:"ad_id,date_start,spend,impressions,clicks",level:"ad",time_increment:"1",
+      time_range:JSON.stringify({since,until})
+    });
+    // Refresh current figures every pass and resume older history in bounded slices.
+    const recent=today.minus({days:3}).toISODate()!;
+    const insights=await range(recent,today.toISODate()!);
+    const floor=today.minus({days:90}).toISODate()!;
+    let oldest=state?.oldest_day && state.oldest_day<recent?state.oldest_day:recent;
+    if(oldest>floor){
+      const end=DateTime.fromISO(oldest,{zone:tenant.timezone});
+      const from=end.minus({days:7}).toISODate()!;
+      const start=from<floor?floor:from;
+      insights.push(...await range(start,end.minus({days:1}).toISODate()!));
+      oldest=start;
+    }
     const adIds = new Set(ads.map((a) => a.id));
     await transaction(async (db) => {
       // Batch writes: one multi-row insert each instead of a round trip per row.
@@ -111,6 +115,15 @@ export async function syncAds(tenant: Tenant, actorId: string | null) {
             spendRows.map((row) => Number(row.clicks || 0)),
           ],
         );
+      // Only rows actually present in this completed observation may drive automation.
+      await db.query("delete from mori_private.ad_observations o using mori_ads a where a.tenant_id=$1 and a.account_id=$2 and o.tenant_id=a.tenant_id and o.ad_id=a.id",[tenant.id,account.id]);
+      const observed=spendRows.filter(r=>r.date_start>=recent);
+      if(observed.length) await db.query(`insert into mori_private.ad_observations(tenant_id,ad_id,day)
+        select $1,* from unnest($2::text[],$3::date[])`,[tenant.id,observed.map(r=>r.ad_id),observed.map(r=>r.date_start)]);
+      await db.query(`insert into mori_private.ad_sync_state as s(tenant_id,account_id,oldest_day,next_run)
+        values($1,$2,$3,now()+case when $3::date>$4::date then interval '5 minutes' else interval '1 hour' end)
+        on conflict(tenant_id,account_id) do update set oldest_day=least(s.oldest_day,excluded.oldest_day),next_run=excluded.next_run`,
+        [tenant.id,account.id,oldest,floor]);
       days += spendRows.length;
       await audit(db, tenant.id, actorId, "facebook.ads_synced", {
         account_id: account.id,
@@ -122,12 +135,12 @@ export async function syncAds(tenant: Tenant, actorId: string | null) {
   }
   return { ads: adCount, days, warnings };
 }
-export async function optimizeAds(tenant: Tenant) {
+export async function optimizeAds(tenant: Tenant, accountId?:string) {
   const pool = currentPool();
   if (!tenant.automation_enabled) return 0;
   const { rows: ads } = await pool.query<Ad>(
-    "select * from mori_ads where tenant_id=$1 and automation_enabled=true and status='ACTIVE'",
-    [tenant.id],
+    "select * from mori_ads where tenant_id=$1 and automation_enabled=true and status='ACTIVE' and ($2::text is null or account_id=$2)",
+    [tenant.id,accountId??null],
   );
   if (!ads.length) return 0;
   // Only the columns the cohort math reads, and only the rows it can use:
@@ -170,13 +183,13 @@ export async function optimizeAds(tenant: Tenant) {
       continue;
     // Recheck both opt-in switches at the moment the external action is about to run.
     const enabled = await pool.query(
-      "select a.id from mori_ads a join mori_tenants t on t.id=a.tenant_id where a.tenant_id=$1 and a.id=$2 and a.automation_enabled=true and t.automation_enabled=true and a.status='ACTIVE'",
+      "select a.id from mori_ads a join mori_tenants t on t.id=a.tenant_id where a.tenant_id=$1 and a.id=$2 and a.automation_enabled=true and t.archived_at is null and t.automation_enabled=true and a.status='ACTIVE'",
       [tenant.id, ad.id],
     );
     if (!enabled.rowCount) continue;
     // Require a successful current sync; stale spend must never trigger a budget action.
     const fresh = await pool.query(
-      "select count(distinct day)::int as n from mori_spend where tenant_id=$1 and ad_id=$2 and day between (now() at time zone $3)::date-3 and (now() at time zone $3)::date-1 and updated_at > now()-interval '2 hours'",
+      "select count(distinct day)::int as n from mori_private.ad_observations where tenant_id=$1 and ad_id=$2 and day between (now() at time zone $3)::date-3 and (now() at time zone $3)::date-1 and observed_at > now()-interval '2 hours'",
       [tenant.id, ad.id, tenant.timezone],
     );
     if (fresh.rows[0].n !== 3) continue;

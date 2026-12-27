@@ -66,9 +66,9 @@ async function main() {
         await db.query("insert into mori_resources(tenant_id,id,name,type,token_encrypted,connected_by) values ($1,$2,'QA','page','test',$3)", [tenant, shard.id, user]);
       }));
     }
-    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 1, pages: 2 });
-    assert.deepEqual(await backfillRoutes(true), { apply: true, clients: 1, pages: 2 });
-    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 0, pages: 0 });
+    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 1, pages: 2, membershipDifferences: 1 });
+    assert.deepEqual(await backfillRoutes(true), { apply: true, clients: 1, pages: 2, membershipDifferences: 1 });
+    assert.deepEqual(await backfillRoutes(), { apply: false, clients: 0, pages: 0, membershipDifferences: 0 });
     const visible = await listWorkspaces(user);
     assert.equal(visible.length, 2);
     assert.deepEqual(await listWorkspaces(randomUUID()), []);

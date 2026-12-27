@@ -315,7 +315,7 @@ export function KnowledgeView() {
                   notify(
                     r.status === "failed"
                       ? r.error
-                      : `${f.name} is ready. ${r.chunk_count} passages indexed.`,
+                      : r.status==="processing" ? "Indexing queued. Progress appears in the document list." : `${f.name} is ready. ${r.chunk_count} passages indexed.`,
                     r.status === "failed" ? "error" : "success",
                   );
                 } catch {}
@@ -334,7 +334,7 @@ export function KnowledgeView() {
                 try {
                   const r = await upload("knowledge", f);
                   notify(
-                    r.error || "Your knowledge file is ready.",
+                    r.error || (r.status==="processing" ? "Indexing queued." : "Your knowledge file is ready."),
                     r.error ? "error" : "success",
                   );
                 } catch {}

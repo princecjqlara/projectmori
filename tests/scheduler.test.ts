@@ -51,6 +51,7 @@ it("accepts a signed database ticket only once for the due worker", async () => 
     expect((await routes[2]("?job=due", header)).status).toBe(401);
     expect(query).toHaveBeenCalledWith(expect.stringContaining("expires_at>now()"), [ticket]);
     expect(runWorkerJob).toHaveBeenCalledTimes(1);
+    expect(runWorkerJob).toHaveBeenCalledWith("due","primary");
   } finally { query.mockRestore(); }
 });
 it("dispatches one job per authorized request", async () => {

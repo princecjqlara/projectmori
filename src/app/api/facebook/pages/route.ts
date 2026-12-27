@@ -73,8 +73,14 @@ async function health() {
     Promise.all(shards.map(async shard => {
       try {
         const info = await measureShard(shard);
+        const {rows:[queue]}=await shard.pool.query(`select
+          (select completed_at from mori_private.worker_health where job='due') as last_tick,
+          (select count(*) from mori_webhook_events where status in ('pending','processing')) as incoming,
+          (select count(*) from mori_private.reply_jobs where status='failed') as failed_replies,
+          (select count(*) from mori_private.reply_jobs where status='pending') as waiting_replies,
+          (select min(created_at) from mori_private.reply_jobs where status='pending') as oldest_reply`);
         return {
-          id: shard.id, quota: info.quota, used: info.bytes, tenants: info.tenants,
+          id: shard.id, queue, quota: info.quota, used: info.bytes, tenants: info.tenants,
           state: info.readonly ? "read only" : info.state,
           failed: info.failed, connections: shard.pool.totalCount, waiting: shard.pool.waitingCount,
           forecast: info.forecast, backup: info.verifiedBackupAt, migration: info.migration,

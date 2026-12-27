@@ -19,7 +19,7 @@ import { moneyMinor } from "@/lib/domain";
 import { businessProfileSchema } from "@/lib/business";
 import { snapshotResponse } from "@/server/snapshot-response";
 import { prepareUpload, readUpload } from "@/server/uploads";
-import { extractKnowledge, embed, answerKnowledge } from "@/server/knowledge";
+import { extractKnowledge, answerKnowledge } from "@/server/knowledge";
 import { sendMessage } from "@/server/facebook";
 import { planTouchpoints } from "@/server/bot";
 import type { IntakeField } from "@/lib/types";
@@ -53,7 +53,31 @@ async function contactFor(ctx: Context, id: string, lock = false): Promise<Conta
     throw new HttpError(404, "Contact not found or not assigned to you.");
   return contact;
 }
-async function snapshot(ctx: Context) {
+async function contactPage(ctx:Context,q:URLSearchParams) {
+  const t=ctx.tenant.id;
+  const after=q.get("after"), id=q.get("id");
+  const {rows}=await ctx.db.query(`
+    select c.*,coalesce(s.users,'{}') shared_with,coalesce(s.mine,'{}') shared_by_me
+    from mori_contacts c left join lateral (
+      select array_agg(user_id) users,array_agg(user_id) filter(where shared_by=$2) mine
+      from mori_contact_shares where tenant_id=$1 and contact_id=c.id
+    ) s on true where c.tenant_id=$1
+      and ($3::uuid is null or (c.first_inquiry_at,c.id)<(select first_inquiry_at,id from mori_contacts where tenant_id=$1 and id=$3))
+      and ($4::uuid is null or c.id=$4)
+      and ($5='all' or c.stage=$5) and ($6='all' or c.page_id=$6)
+      and ($7='all' or ($7='mine' and c.assigned_to=$2) or ($7='shared' and $2=any(s.users)))
+      and ($8='' or strpos(lower(concat_ws(' ',c.name,c.messenger_name,c.phone,c.email,c.tags::text,left(c.id::text,6))),lower($8))>0)
+      order by c.first_inquiry_at desc,c.id desc limit 51`,
+      [t,ctx.userId,after?uuid.parse(after):null,id?uuid.parse(id):null,q.get("stage")||"all",q.get("page")||"all",
+       q.get("owner")||"all",z.string().max(200).parse(q.get("q")??"")]);
+  const contacts=rows.slice(0,50).map(c=>({...c,name:contactDisplayName(c)}));
+  const ids=contacts.map(c=>c.id);
+  const orders=(await ctx.db.query("select * from mori_orders where tenant_id=$1 and contact_id=any($2::uuid[]) order by created_at desc,id",[t,ids])).rows;
+  const touchpoints=id?(await ctx.db.query("select * from mori_touchpoints where tenant_id=$1 and contact_id=$2 order by scheduled_at",[t,id])).rows:[];
+  return {contacts,orders,touchpoints,next:rows.length>50?ids.at(-1):null};
+}
+
+async function snapshot(ctx: Context, mode = "full") {
   const t = ctx.tenant.id;
   if (ctx.role === "client") {
     const { id, name, role, timezone, currency, business_profile, intake_fields, followup_templates } = ctx.tenant;
@@ -68,14 +92,18 @@ async function snapshot(ctx: Context) {
   // The authenticated DB role applies RLS to every collection, including calendar totals.
   // Bounded collections: messages/spend are the fastest-growing tables, so the snapshot
   // takes a recent window and inbox views fetch older history per conversation.
+  const metrics=["overview","reports","calendar","ads"].includes(mode);
   const queries = {
-    contacts:
+    contacts: metrics ?
+      "select id,stage,name,source,source_ad_id,first_inquiry_at,messenger_name,profile_pic,bot_state,"+
+      (mode==="reports"?"form_answers":"'{}'::jsonb as form_answers")+
+      " from mori_contacts where tenant_id=$1 order by first_inquiry_at desc,id desc" :
       `select c.*, coalesce(s.users,'{}') shared_with,coalesce(s.mine,'{}') shared_by_me from mori_contacts c
        left join (select contact_id,array_agg(user_id) users,
          array_agg(user_id) filter(where shared_by=$2) mine from mori_contact_shares
          where tenant_id=$1 group by contact_id) s on s.contact_id=c.id
        where c.tenant_id=$1 order by c.first_inquiry_at desc,c.id`,
-    orders:
+    orders:metrics ? "select id,contact_id,amount_minor,status,created_at,paid_at from mori_orders where tenant_id=$1 and status='paid'" :
       "select * from mori_orders where tenant_id=$1 order by created_at desc,id",
     ads: "select * from mori_ads where tenant_id=$1 order by name",
     spend:
@@ -96,8 +124,14 @@ async function snapshot(ctx: Context) {
   };
   const collections: Record<string, unknown[]> = {};
   // A transaction owns one connection; keep its queries sequential.
-  for (const [key, sql] of Object.entries(queries))
-    collections[key] = (await ctx.db.query(sql, key==="contacts" ? [t,ctx.userId] : [t])).rows;
+  for (const [key, sql] of Object.entries(queries)) {
+    const needed = mode === "full" || key === "resources" ||
+      (metrics && ["members","ads","spend","contacts","orders","touchpoints"].includes(key)) ||
+      (["contacts","studio","knowledge","settings"].includes(mode) && key === "members") ||
+      (["studio","knowledge"].includes(mode) && ["faqs","documents"].includes(key)) ||
+      (mode === "settings" && key==="audit");
+    collections[key] = needed ? (await ctx.db.query(sql, key==="contacts" && !metrics ? [t,ctx.userId] : [t])).rows : [];
+  }
   collections.contacts = (collections.contacts as Contact[]).map(contact => ({
     ...contact, name: contactDisplayName(contact),
   }));
@@ -107,6 +141,7 @@ async function snapshot(ctx: Context) {
   return {
     tenant: { ...ctx.tenant, business_profile: profile.success ? profile.data : null },
     ...collections,
+    mode,
     page_fields: await publishedFields(ctx, pages),
     integrations: {
       supabase: true,
@@ -257,13 +292,33 @@ async function syncMutation(ctx: Context, envelope: MutationEnvelope) {
 
 export async function GET(request: Request, context: RouteContext) {
   const { path } = await context.params;
+  if (path.length===1 && path[0]==="directory") return api(()=>withTenant(request, ctx=>contactPage(ctx,new URL(request.url).searchParams)));
+  if (path.length===3 && path[0]==="contacts" && path[2]==="history") return api(()=>withTenant(request, async ctx=>{
+    const contact=await contactFor(ctx,uuid.parse(path[1]));
+    const before=new URL(request.url).searchParams.get("before");
+    const {rows}=await ctx.db.query(
+      "select m.* from mori_messages m where tenant_id=$1 and contact_id=$2 and ($3::uuid is null or (m.sent_at,m.id)<(select sent_at,id from mori_messages where tenant_id=$1 and contact_id=$2 and id=$3)) order by sent_at desc,id desc limit 51",
+      [ctx.tenant.id,contact.id,before?uuid.parse(before):null]);
+    return {messages:rows.slice(0,50).reverse(),more:rows.length>50};
+  }));
   if (path.length === 1 && path[0] === "snapshot" ||
       path.length === 2 && path.join("/") === "sync/bootstrap") {
     try {
       // Authenticate and apply RLS before considering any client-side ETag.
-      const value = await withTenant(request, path[0] === "snapshot" ? snapshot : syncBootstrap,
-        ["head", "admin", "member", "client"]);
-      return snapshotResponse(value, request);
+      return await withTenant(request, async ctx=>{
+        if (path[0]!=="snapshot") return snapshotResponse(await syncBootstrap(ctx),request);
+        const mode=z.enum(["full","agency","pages","studio","contacts","knowledge","settings","overview","calendar","reports","ads"])
+          .parse(new URL(request.url).searchParams.get("view") || "full");
+        const [version]=await syncMetadata(ctx,
+          "select revision,(now() at time zone $2)::date as day from mori_private.workspace_versions where tenant_id=$1",
+          [ctx.tenant.id,ctx.tenant.timezone]);
+        const tag=version && '"'+createHash("sha256").update(JSON.stringify([
+          process.env.VERCEL_GIT_COMMIT_SHA,ctx.tenant.id,ctx.role,ctx.userId,mode,version
+        ])).digest("base64url")+'"';
+        if(tag && request.headers.get("if-none-match")?.replace(/^W\//,"")===tag)
+          return snapshotResponse(null,request,tag);
+        return snapshotResponse({...await snapshot(ctx,mode),revision:version?.revision,mode},request,tag);
+      },["head","admin","member","client"]);
     } catch (error) {
       return apiError(error);
     }
@@ -300,7 +355,7 @@ export async function POST(request: Request, context: RouteContext) {
     (path.length === 2 && ["knowledge/search", "sync/mutations", "touchpoints/plan", "facebook/sync"].includes(path.join("/"))) ||
     (path.length === 3 && path[0] === "contacts" && path[2] === "autofill");
   if (!validPath) return apiError(new HttpError(404, "Endpoint not found."));
-  if (path[0] === "uploads") return api(() => withTenant(request, ctx => prepareUpload(ctx, request)));
+  if (path[0] === "uploads") return api(() => withTenant(request, ctx => prepareUpload(ctx, request),undefined,"short"));
   if (path[0] === "media") return uploadMedia(request);
   if (path[0] === "knowledge" && path[1] !== "search")
     return uploadKnowledge(request);
@@ -335,7 +390,7 @@ export async function POST(request: Request, context: RouteContext) {
         const contact = await contactFor(ctx, path[1]);
         try {
           const fields = contact.page_id
-            ? (await publishedFields(ctx, [contact.page_id]))[contact.page_id] ?? []
+            ? (await currentPool().query("select live->'fields' as fields from mori_private.page_bots where tenant_id=$1 and page_id=$2",[ctx.tenant.id,contact.page_id])).rows[0]?.fields ?? []
             : ctx.tenant.intake_fields;
           return await autofillContact({ ...ctx.tenant, intake_fields: fields }, contact, {
             actorId: ctx.userId,
@@ -350,7 +405,7 @@ export async function POST(request: Request, context: RouteContext) {
             "Jev could not complete autofill. Existing details were preserved. Check the AI connection and try again.",
           );
         }
-      });
+      },undefined,"short");
     if (path[0] === "contacts")
       return withTenant(request, async (ctx) => {
         const body = z
@@ -453,21 +508,21 @@ export async function POST(request: Request, context: RouteContext) {
           body.media,
         );
         await ctx.db.query(
-          "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2",
+          "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2 and not opted_out",
           [ctx.tenant.id, contact.id],
         );
         await audit(ctx.db, ctx.tenant.id, ctx.userId, "message.sent", {
           contact_id: contact.id,
         });
         return result;
-      });
+      },undefined,"short");
     if (path[0] === "knowledge" && path[1] === "search")
       return withTenant(request, async (ctx) => {
         const { question } = z
           .object({ question: z.string().trim().min(2).max(2000) })
           .parse(await request.json());
         return answerKnowledge(ctx.db, ctx.tenant.id, question, ctx.tenant);
-      });
+      },undefined,"short");
     if (path[0] === "faqs")
       return withTenant(
         request,
@@ -516,7 +571,7 @@ export async function POST(request: Request, context: RouteContext) {
           // Reads ad accounts accessible to this administrator; tokens remain server-side.
           return syncAds(ctx.tenant, ctx.userId);
         },
-        ["head", "admin"],
+        ["head", "admin"],"short",
       );
     throw new HttpError(404, "Endpoint not found.");
   });
@@ -770,58 +825,39 @@ export async function DELETE(request: Request, context: RouteContext) {
 }
 
 async function uploadKnowledge(request: Request) {
-  return api(() =>
-    withTenant(
-      request,
-      async (ctx) => {
-        const file = await readUpload(ctx, request, "knowledge");
-        const { rows } = await ctx.db.query(
-          "insert into mori_documents (tenant_id,name) values ($1,$2) returning id",
-          [ctx.tenant.id, file.name.slice(0, 250)],
-        );
-        const id = rows[0].id;
-        try {
-          const chunks = await extractKnowledge(file);
-          if (!process.env.EMBEDDING_API_KEY) {
-            await ctx.db.query(
-              `insert into mori_chunks (tenant_id,document_id,chunk_index,content)
-               select $1,$2,ordinality-1,content from unnest($3::text[]) with ordinality as parts(content,ordinality)`,
-              [ctx.tenant.id, id, chunks],
-            );
-          } else for (let i = 0; i < chunks.length; i++) {
-            const vector = await embed(chunks[i], ctx.tenant.id);
-            await ctx.db.query(
-              "insert into mori_chunks (tenant_id,document_id,chunk_index,content,embedding) values ($1,$2,$3,$4,$5::extensions.vector)",
-              [
-                ctx.tenant.id,
-                id,
-                i,
-                chunks[i],
-                vector ? JSON.stringify(vector) : null,
-              ],
-            );
-          }
-          await ctx.db.query(
-            "update mori_documents set status='ready',chunk_count=$3 where tenant_id=$1 and id=$2",
-            [ctx.tenant.id, id, chunks.length],
-          );
-          return { id, status: "ready", chunk_count: chunks.length };
-        } catch (error) {
-          // Provider/extraction errors are safe summaries; SQL errors abort this transaction.
-          const message =
-            error instanceof Error && !("code" in error)
-              ? error.message.slice(0, 250)
-              : "Indexing failed. Please try again.";
-          await ctx.db.query(
-            "update mori_documents set status='failed',error=$3 where tenant_id=$1 and id=$2",
-            [ctx.tenant.id, id, message],
-          );
-          return { id, status: "failed", error: message };
-        }
-      },
-      ["head", "admin"],
-    ),
-  );
+  return api(async () => {
+    const file = await withTenant(request, ctx => readUpload(ctx, request, "knowledge"),
+      ["head", "admin"], "short");
+    // Parse before checking out a connection, then reauthorize the atomic write.
+    const result = await extractKnowledge(file).then(
+      chunks => ({chunks}),
+      () => ({error:"Could not extract text. Check the file type and contents."}),
+    );
+    return withTenant(request, async ctx => {
+      const {rows:[{id}]} = await ctx.db.query(
+        "insert into mori_documents (tenant_id,name) values ($1,$2) returning id",
+        [ctx.tenant.id, file.name.slice(0,250)],
+      );
+      if ("error" in result) {
+        await ctx.db.query("update mori_documents set status='failed',error=$3 where tenant_id=$1 and id=$2",
+          [ctx.tenant.id,id,result.error]);
+        return {id,status:"failed",error:result.error};
+      }
+      const {chunks}=result;
+      if (process.env.EMBEDDING_API_KEY) {
+        await syncMetadata(ctx,"insert into mori_private.index_jobs(tenant_id,document_id,chunks) values($1,$2,$3)",
+          [ctx.tenant.id,id,JSON.stringify(chunks)]);
+        return {id,status:"processing",chunk_count:chunks.length};
+      }
+      await ctx.db.query(
+        "insert into mori_chunks (tenant_id,document_id,chunk_index,content) select $1,$2,ordinality-1,content from unnest($3::text[]) with ordinality as parts(content,ordinality)",
+        [ctx.tenant.id,id,chunks],
+      );
+      await ctx.db.query("update mori_documents set status='ready',chunk_count=$3 where tenant_id=$1 and id=$2",
+        [ctx.tenant.id,id,chunks.length]);
+      return {id,status:"ready",chunk_count:chunks.length};
+    },["head","admin"]);
+  });
 }
 async function uploadMedia(request: Request) {
   return api(() =>
@@ -881,6 +917,6 @@ async function uploadMedia(request: Request) {
               : "file",
         name: file.name,
       };
-    }),
+    },undefined,"short"),
   );
 }

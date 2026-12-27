@@ -152,7 +152,7 @@ export async function botReply(
   if (exactChoiceAnswer) isQuestion = false;
   if (human) {
     await db.query(
-      "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2",
+      "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2 and not opted_out",
       [tenant.id, contact.id],
     );
     await db.query(
@@ -209,7 +209,7 @@ export async function botReply(
         });
     } else {
       await db.query(
-        "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2",
+        "update mori_contacts set bot_state='human' where tenant_id=$1 and id=$2 and not opted_out",
         [tenant.id, contact.id],
       );
       await sendMessage(
@@ -239,7 +239,7 @@ export async function botReply(
         ),
     );
     await db.query(
-      "update mori_contacts set bot_state='faq',stage=case when stage='converted' then stage else $3 end where tenant_id=$1 and id=$2",
+      "update mori_contacts set bot_state='faq',stage=case when stage='converted' then stage else $3 end where tenant_id=$1 and id=$2 and not opted_out",
       [tenant.id, contact.id, qualifies ? "qualified" : "not_qualified"],
     );
     contact.bot_state = "faq";

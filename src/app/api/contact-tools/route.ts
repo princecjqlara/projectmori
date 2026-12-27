@@ -9,8 +9,9 @@ const action = z.discriminatedUnion("action", [
 ]);
 
 export async function POST(request: Request) {
-  return api(() => withTenant(request, async ctx => {
+  return api(async () => {
     const body = action.parse(await request.json());
+    return withTenant(request, async ctx => {
     const tenant = ctx.tenant.id;
     if (body.action === "refresh") {
       // RLS chooses the batch. The worker enriches future incoming messages independently.
@@ -40,7 +41,8 @@ export async function POST(request: Request) {
     await audit(ctx.db,tenant,ctx.userId,body.remove?"contact.unshared":"contact.shared",
       {contact_id:body.id,user_id:body.userId});
     return {ok:true};
-  }));
+    }, undefined, body.action==="refresh" ? "short" : "atomic");
+  });
 }
 
 export async function GET(request:Request) {

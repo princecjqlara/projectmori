@@ -9,6 +9,7 @@ type Asset = { id: string; name: string; kind: string; facebook_id: string; expi
 type Connection = { id: string; name: string; type: string; status: string; connected_by?: string; updated_at: string; canTransfer:boolean };
 type Metric = {
   id: string; state: string; quota?: number; used?: number; accepting?: boolean; tenants?: number;
+  queue?: {last_tick:string|null; incoming:number; failed_replies:number; waiting_replies:number; oldest_reply:string|null};
   failed?: number; connections?: number; waiting?: number;
   backup?: string | null; migration?: string | null; forecast?: {daily:number;days:number} | null;
 };
@@ -150,6 +151,12 @@ function Connections({ request, refresh, tenantId }: Props) {
             {entry.quota && entry.used !== undefined &&
               <><small>{entry.tenants} clients · {(entry.used / 1e6).toFixed(1)} / {(entry.quota / 1e6).toFixed(1)} MB
                 · {entry.failed} failed webhooks · {entry.connections} pool connections · {entry.waiting} waiting</small>
+              {entry.queue && <small>
+                Last completed worker cycle {entry.queue.last_tick ? new Date(entry.queue.last_tick).toLocaleString() : "unknown"}
+                {" · "}{entry.queue.incoming} active webhook batches · {entry.queue.waiting_replies} replies waiting
+                {" · "}{entry.queue.failed_replies} replies need review
+                {entry.queue.oldest_reply && " · Oldest queued "+new Date(entry.queue.oldest_reply).toLocaleString()}
+              </small>}
               <progress max={entry.quota} value={entry.used} aria-label={entry.id + " storage usage"} />
               <small>{entry.forecast ?
                 `Estimated ${entry.forecast.days} days to write limit · +${(entry.forecast.daily / 1e6).toFixed(2)} MB/day`

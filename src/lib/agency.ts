@@ -24,6 +24,7 @@ export type Subscription = {
   currency: string;
   amount_minor: number;
   allowance: number | null;
+  cost_limit_usd?: number | null;
   state: "trial" | "active" | "paused" | "cancelled" | "pending";
   started_at: string;
   period_start: string;

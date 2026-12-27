@@ -39,6 +39,10 @@ export async function backfillRoutes(apply = false) {
       if (!page || page.owner !== r.tenant_id) throw new Error("Conflicting Page. Resolve before importing.");
       if (page.active === r.active) pages.delete(r.page_id);
     }
+    const actual=new Set((await db.query("select user_id,tenant_id from mori_private.membership_routes")).rows.map(m=>m.tenant_id+":"+m.user_id));
+    let missing=0;
+    for(const m of memberships)if(!actual.delete(m.tenant_id+":"+m.user_id))missing++;
+    const membershipDifferences=missing+actual.size;
     if (apply) {
       for (const [id,shard] of clients) await db.query(
         "insert into mori_private.tenant_routes(tenant_id,shard_id) values($1,$2)", [id,shard],
@@ -52,6 +56,6 @@ export async function backfillRoutes(apply = false) {
          on conflict(page_id) do update set active=excluded.active`, [id,page.owner,page.active],
       );
     }
-    return { apply, clients: clients.size, pages: pages.size };
+    return { apply, clients: clients.size, pages: pages.size, membershipDifferences };
   }));
 }

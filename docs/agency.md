@@ -32,7 +32,9 @@ Check suggested answers for conflicting prices, expired promotions and private i
 
 ## Subscription accounting
 
-Each plan covers a calendar month beginning at midnight in the workspace time zone. Grace is measured in 24-hour intervals. Record receipts manually with unique references and renew the period explicitly. The ledger does not charge cards, send renewal email or involve a payment gateway. The overview flags renewals due in the next seven days. A token allowance is a reporting target. The subscription gate uses dates and state.
+Each plan covers a calendar month beginning at midnight in the workspace time zone. Grace is measured in 24-hour intervals. Record receipts manually with unique references and renew the period explicitly. The ledger does not charge cards, send renewal email or involve a payment gateway. The overview flags renewals due in the next seven days. The subscription gate checks dates and state. A configured token allowance or USD spend ceiling blocks further model calls when the remaining budget cannot cover the configured reserve. A missing provider price blocks the next call under a cost ceiling. Missing token counts have the same effect under a token allowance. A final call can exceed the reserve. Reconcile interrupted requests and unreported charges with provider records. The [rollout guide](reliability-rollout.md) describes the settings.
+
+A Head can suspend a Team Leader or Staff login. This blocks access centrally and clears business memberships and contact assignments. Restoration repeats cleanup before enabling login. Grant access again explicitly. A Head or Team Leader can remove a client representative from an individual business.
 
 Provider cost reporting uses recorded calls. Incomplete usage is marked as such. Head profitability is an estimate from this period's receipts, user-entered infrastructure allocation and exchange rate, and recorded provider costs. These two calculator inputs are local to the preview. Team Leaders and Staff see usage on assigned Pages only. The client portal excludes provider prices.
 

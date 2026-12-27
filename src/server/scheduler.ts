@@ -18,20 +18,21 @@ async function consumeTicket(request: Request, header: string, secret: string) {
   const result = await shard.pool.query(
     "delete from mori_private.dispatch_tickets where id=$1 and expires_at>now()", [ticket],
   );
-  return result.rowCount === 1;
+  return result.rowCount === 1 ? label : false;
 }
 
 export function dispatchJob(request: Request) {
   return api(async () => {
     const secret = process.env.CRON_SECRET;
     const header = request.headers.get("authorization") ?? "";
-    if (!secret || secret.trim().length < 16 ||
-        (!safeEqual(header, "Bearer " + secret) && !await consumeTicket(request, header, secret)))
+    if (!secret || secret.trim().length < 16) throw new HttpError(401,"Scheduler authorization required.");
+    const ticket = safeEqual(header, "Bearer " + secret) ? null : await consumeTicket(request, header, secret);
+    if (ticket===false)
       throw new HttpError(401, "Scheduler authorization required.");
     const params = new URL(request.url).searchParams;
     if (params.getAll("job").length > 1) throw new HttpError(400, "Specify one job.");
     const job = jobs.parse(params.get("job") ?? "webhooks");
-    const result = await runWorkerJob(job);
+    const result = ticket ? await runWorkerJob(job,ticket) : await runWorkerJob(job);
     if (job === "recover") await removeAbandonedUploads();
     return result;
   });

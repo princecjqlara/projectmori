@@ -44,9 +44,11 @@ it.skipIf(!port)("isolates invited clients and gates automated replies by subscr
     const req=(user:string,body?:object)=>new Request("http://localhost/api/agency",{method:body?"POST":"GET",
       headers:{"x-test-user":user,"x-tenant-id":id},body:JSON.stringify(body)});
     const post=(user:string,body:object)=>agencyAction(req(user,body));
-    const create={action:"create",name:"Cafe"};
+    const create={action:"create",name:"Cafe",operation:randomUUID()};
     await expect(post(client,create)).rejects.toMatchObject({status:403});
     id=(await post(staff,create) as {id:string}).id;
+    expect(await post(staff,create)).toMatchObject({id});
+    expect((await pool.query("select count(*)::int as n from mori_tenants")).rows[0].n).toBe(1);
     expect(await botSubscriptionActive(id)).toBe(false);
     await expect(post(staff,{action:"archive",id,archived:true})).rejects.toMatchObject({status:403});
     await pool.query(`insert into mori_memberships(tenant_id,user_id,role,name,email)
@@ -78,6 +80,19 @@ it.skipIf(!port)("isolates invited clients and gates automated replies by subscr
     const owner=await agencyOverview(req(head));
     expect(owner.leads[0].phase).toBe("For review");
     expect(owner.current?.usage[0].cost).toBe(1.25);
+    const {meteredRequest}=await import("@/server/ai-usage");
+    const invoke=vi.fn(async()=>({model:"provider-version",usage:{input_tokens:5,output_tokens:1,cost:0.02}}));
+    const call=()=>meteredRequest("fake","model",invoke,{tenant:id,purpose:"knowledge"});
+    await expect(call()).rejects.toMatchObject({status:429});
+    expect(invoke).not.toHaveBeenCalled();
+    await post(head,{...plan,allowance:null,cost_limit_usd:1.26});
+    const pair=await Promise.allSettled([call(),call()]);
+    expect(pair.filter(r=>r.status==="fulfilled")).toHaveLength(1);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect((await agencyOverview(req(client))).current?.subscription?.cost_limit_usd).toBeNull();
+    expect((await pool.query("select model,requested_model from mori_private.ai_usage_events where purpose='knowledge' and tenant_id=$1",[id])).rows)
+      .toEqual([{model:"provider-version",requested_model:"model"}]);
+    await expect(call()).rejects.toMatchObject({status:429});
     await post(head,{...assigned,revoke:true});
     await expect(post(staff,lead)).rejects.toMatchObject({status:403});
     await post(head,{action:"archive",id,archived:true});
@@ -85,6 +100,14 @@ it.skipIf(!port)("isolates invited clients and gates automated replies by subscr
     await expect(agencyOverview(req(client))).rejects.toMatchObject({status:403});
     await post(head,{action:"archive",id,archived:false});
     expect(await botSubscriptionActive(id)).toBe(true);
+    await post(head,{action:"removeClient",userId:client});
+    await expect(agencyOverview(req(client))).rejects.toMatchObject({status:403});
+    await post(head,assigned);
+    await post(head,{action:"suspend",userId:staff,suspended:true});
+    await expect(post(staff,create)).rejects.toMatchObject({status:403});
+    expect((await pool.query("select 1 from mori_memberships where user_id=$1",[staff])).rowCount).toBe(0);
+    await post(head,{action:"suspend",userId:staff,suspended:false});
+    await post(head,assigned);
   }finally{
     Reflect.set(globalThis,"moriRegistry",old);
     await pool.end();

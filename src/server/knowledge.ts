@@ -1,8 +1,9 @@
+import { providerTimeout } from "./deadline";
 import type { DB } from "./db";
 import { businessAnswers, businessProfileSchema } from "@/lib/business";
 import type { Tenant } from "@/lib/types";
 import { decide, chosen, yes } from "./jev";
-import { recordUsage, withUsage } from "./ai-usage";
+import { meteredRequest, withUsage } from "./ai-usage";
 import type { BotConfig } from "@/lib/bot-studio";
 
 const DEFAULT_MAX_CHUNKS = 512;
@@ -82,7 +83,8 @@ export async function extractKnowledge(file: File) {
 }
 export async function embed(text: string, tenantId?: string): Promise<number[] | null> {
   if (!process.env.EMBEDDING_API_KEY) return null;
-  const response = await fetch(
+  const json = await meteredRequest("embeddings",process.env.EMBEDDING_MODEL || "text-embedding-3-small",async()=>{
+    const response = await fetch(
     process.env.EMBEDDING_API_URL || "https://api.openai.com/v1/embeddings",
     {
       method: "POST",
@@ -95,13 +97,12 @@ export async function embed(text: string, tenantId?: string): Promise<number[] |
         model: process.env.EMBEDDING_MODEL || "text-embedding-3-small",
         dimensions: 1536,
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: providerTimeout(30000),
     },
   );
   if (!response.ok) throw new Error("Embedding provider failed.");
-  const json = await response.json();
-  await recordUsage("embeddings", process.env.EMBEDDING_MODEL || "text-embedding-3-small", json,
-    tenantId ? { tenant:tenantId, purpose:"indexing" } : undefined);
+    return response.json();
+  },tenantId ? {tenant:tenantId,purpose:"indexing"} : undefined);
   const vector = json.data?.[0]?.embedding;
   if (
     !Array.isArray(vector) ||

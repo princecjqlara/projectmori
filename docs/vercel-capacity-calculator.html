@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mori · Vercel capacity estimate</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f1;color:#183630;font:16px/1.55 system-ui,sans-serif}main{max-width:1020px;margin:auto;padding:4vw 20px}h1{font:normal clamp(32px,5vw,52px)/1.1 Georgia,serif;margin:8px 0 14px;letter-spacing:-.03em}h2{font-size:19px;margin-top:0}p{max-width:75ch}header small{letter-spacing:.12em;text-transform:uppercase;font-weight:700;color:#436961}.layout{display:grid;grid-template-columns:1fr 1fr;gap:20px;align-items:start;margin:30px 0}form,section{border:1px solid #d3ded3;border-radius:18px;background:white;padding:22px}label,.stat{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:9px 0;border-bottom:1px solid #e6ece7}label{font-size:14px}input,button{font:inherit;color:inherit}input{width:108px;padding:6px 8px;border-radius:7px;border:1px solid #b8c9bf}input:invalid{border:2px solid #b52427}button{margin-top:18px;cursor:pointer;border-radius:20px;background:#e2efe7;border:0;padding:9px 19px;font-weight:bold}section{background:#153c36;color:#f2fbf8}.stat{border-color:#42635d}.stat b{text-align:right;font-variant-numeric:tabular-nums}output{display:block;font-size:38px;line-height:1.3;color:#bbf0cd;overflow-wrap:anywhere}small{font-size:13px}a{color:#165b4d}.bar{height:14px;display:flex;border-radius:7px;overflow:hidden;margin-top:22px}.bar i:nth-child(1){background:#fbcd8b}.bar i:nth-child(2){background:#8dd8f0}.bar i:nth-child(3){background:#bde5a1}.legend{display:flex;gap:13px;flex-wrap:wrap;margin-top:9px}.legend span:nth-child(1){color:#fbcd8b}.legend span:nth-child(2){color:#8dd8f0}.legend span:nth-child(3){color:#bde5a1}details{padding:15px 0}summary{cursor:pointer;font-weight:bold}aside{font-size:14px;color:#47645e}@media(max-width:730px){.layout{grid-template-columns:1fr}main{padding:25px 14px}form,section{padding:17px}}
+</style>
+<main>
+<header><small>Mori / Capacity planning · 27 Dec 2026</small>
+<h1>What will dashboard polling cost?</h1>
+<p>Model a month of visible workspace tabs. The initial scenario uses the 5,000-contact overview fixture and hypothetical compute usage. This calculator runs locally and has no connection to your billing account.</p></header>
+<div class="layout">
+<form id="inputs">
+<h2>Monthly workload</h2>
+<label>Simultaneously visible tabs <input name="tabs" type="number" value="100" min="0" max="1000000" required></label>
+<label>Hours visible per day <input name="hours" type="number" value="8" step="any" min="0" max="24" required></label>
+<label>Days per month <input name="days" type="number" value="22" min="0" max="31" required></label>
+<label>Average poll interval in seconds <input name="seconds" type="number" value="62.5" step="any" min="1" max="86400" required></label>
+<label>Responses with changes (%) <input name="changed" type="number" value="10" step="any" min="0" max="100" required></label>
+<label>Compressed KB per changed response <input name="kb" type="number" value="128.942" step="any" min="0" max="1000000" required></label>
+<label>Active CPU milliseconds per poll <input name="cpu" type="number" value="40" step="any" min="0" max="1000000" required></label>
+<label>Billed GB-seconds per poll <input name="memory" type="number" value="1" step="any" min="0" max="100000" required></label>
+<button type="reset">Reset assumptions</button>
+</form>
+<section aria-live="polite">
+<h2>Monthly function estimate</h2>
+<output id="cost"></output>
+<small>USD before credits and transfer fees</small>
+<div id="result">
+<div class="bar" aria-hidden="true"><i></i><i></i><i></i></div>
+<small class="legend"><span id="callsCost"></span><span id="cpuCost"></span><span id="memoryCost"></span></small>
+<div class="stat">Poll requests <b id="polls"></b></div>
+<div class="stat">Polls per second when active <b id="rps"></b></div>
+<div class="stat">Changed response bodies <b id="gb"></b></div>
+<div class="stat">Active CPU <b id="cpuHours"></b></div>
+<div class="stat">Provisioned memory <b id="gbHours"></b></div>
+<p><small>Even a 304 response needs a function invocation. Mori checks authorization and the workspace revision before building a changed response.</small></p>
+</div>
+</section>
+</div>
+<aside>
+<details open><summary>How to replace the estimates with real usage</summary>
+<p>For the same production route and time window, divide active CPU milliseconds by invocations. Divide billed memory GB-hours by invocations, then multiply by 3,600. Concurrent requests may share provisioned memory. Measure the transferred size of a changed response using browser network tools.</p></details>
+<p>Based on <a href="https://vercel.com/docs/functions/usage-and-pricing">Vercel Pro function rates for Tokyo</a> at $0.60 per million invocations, $0.202 per active CPU hour and $0.0167 per provisioned GB-hour. Uses decimal KB and GB. Excludes other app requests, CDN and origin fees, database services, AI, subscriptions and credits. See the <a href="capacity-audit-2026-12-27.md">capacity audit</a> for the deployment checks and worker analysis.</p>
+</aside>
+</main>
+<script>
+const form=document.getElementById("inputs");
+const format=n=>n.toLocaleString("en-US",{maximumFractionDigits:2});
+const money=n=>n.toLocaleString("en-US",{style:"currency",currency:"USD"});
+const show=(id,value)=>document.getElementById(id).textContent=value;
+function update(){
+  const valid=form.checkValidity();
+  document.getElementById("result").hidden=!valid;
+  if(!valid){show("cost","Check inputs");return}
+  const number=key=>form.elements.namedItem(key).valueAsNumber;
+  const rps=number("tabs")/number("seconds");
+  const count=rps*number("hours")*3600*number("days");
+  const cpu=count*number("cpu")/3600000;
+  const mem=count*number("memory")/3600;
+  const parts=[count*0.60/1000000,cpu*0.202,mem*0.0167];
+  const total=parts.reduce((sum,item)=>sum+item,0);
+  show("cost",money(total));
+  show("callsCost","Calls "+money(parts[0]));
+  show("cpuCost","CPU "+money(parts[1]));
+  show("memoryCost","Memory "+money(parts[2]));
+  document.querySelectorAll(".bar i").forEach((el,i)=>el.style.width=(total?100*parts[i]/total:0)+"%");
+  show("polls",format(Math.round(count)));
+  show("rps",format(rps));
+  show("gb",format(count*number("changed")/100*number("kb")/1000000)+" GB");
+  show("cpuHours",format(cpu)+" h");
+  show("gbHours",format(mem)+" GB-h");
+}
+form.addEventListener("input",update);
+form.addEventListener("reset",()=>setTimeout(update,0));
+form.addEventListener("submit",event=>event.preventDefault());
+update();
+</script>
+</html>

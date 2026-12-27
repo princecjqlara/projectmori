@@ -145,8 +145,8 @@ export default function Workspace() {
   const lastSnapshot = useRef<{ key: string; tag: string; value: Snapshot } | null>(null);
   const request = useCallback(
     async (path: string, options: RequestInit = {}) => {
-      const key = session?.user.id + ":" + tenantId;
-      const previous = path === "snapshot" && lastSnapshot.current?.key === key ? lastSnapshot.current : null;
+      const key = session?.user.id + ":" + tenantId + ":" + path;
+      const previous = path.startsWith("snapshot?") && lastSnapshot.current?.key === key ? lastSnapshot.current : null;
       const result = await fetch(`/api/${path}`, {
         ...options,
         headers: {
@@ -160,7 +160,7 @@ export default function Workspace() {
         },
       });
       if (result.status === 304 && previous) return previous.value;
-      if (!result.ok && path === "snapshot") lastSnapshot.current = null;
+      if (!result.ok && path.startsWith("snapshot?")) lastSnapshot.current = null;
       if (result.status === 413) throw new Error("Upload too large. Please try a smaller file.");
       const json = await result.json().catch(() => {
         throw Object.assign(new Error("Server response was incomplete. Please retry."), { status: result.status });
@@ -171,7 +171,7 @@ export default function Workspace() {
       }
       if (!result.ok) throw Object.assign(new Error(json.error || "The request failed."), { status: result.status });
       const tag = result.headers.get("etag");
-      if (path === "snapshot" && tag) lastSnapshot.current = { key, tag, value: json };
+      if (path.startsWith("snapshot?") && tag) lastSnapshot.current = { key, tag, value: json };
       return json;
     },
     [session, tenantId, router],
@@ -207,10 +207,16 @@ export default function Workspace() {
     return () => { active = false; };
   }, [session, request, directoryRevision, tenantId]);
   const refreshSequence = useRef(0);
+  const pendingRefresh = useRef<AbortController | null>(null);
+  const mode = !employee && workspaces.find(w=>w.id===tenantId)?.role!=="client" ? "full" :
+    contactId || newOrder ? "full" : ["agency","pages","studio","knowledge","settings","contacts","overview","reports","calendar","ads"].includes(page) ? page : "full";
   const refreshSnapshot = useCallback(async () => {
     if (!session || !tenantId) return;
+    pendingRefresh.current?.abort();
+    const controller = new AbortController();
+    pendingRefresh.current = controller;
     const sequence = ++refreshSequence.current;
-    return hydrateSnapshot({ requireLiveAccess:true, userId: session.user.id, tenantId, request }).then(result => {
+    return hydrateSnapshot({ requireLiveAccess:true, userId: session.user.id, tenantId, request: () => request("snapshot?view="+mode,{signal:controller.signal}) }).then(result => {
       if (
         sequence !== refreshSequence.current ||
         activeWorkspace.current.userId !== session.user.id ||
@@ -235,8 +241,9 @@ export default function Workspace() {
         }
         setError(e instanceof Error ? e.message : "Cannot load the workspace.");
       }
-    });
-  }, [session, tenantId, request]);
+    })
+    .finally(()=>{if(pendingRefresh.current===controller) pendingRefresh.current=null;});
+  }, [session, tenantId, request, mode]);
   const refresh = useCallback(async () => {
     setLoading(true);
     try { await refreshSnapshot(); }
@@ -245,20 +252,32 @@ export default function Workspace() {
   useEffect(() => {
     void refreshSnapshot();
     if (session && tenantId) {
-      // Pause hidden tabs and avoid synchronizing all clients at once.
-      const timer = setInterval(() => {
-        if (!document.hidden) void refreshSnapshot();
-      }, 30000 + Math.random() * 5000);
+      let timer: ReturnType<typeof setTimeout>, stopped=false;
+      let lastInput=Date.now();
+      const activity=()=>{lastInput=Date.now();};
+      const schedule=()=>{
+        const idle=Date.now()-lastInput>120000;
+        const delay=idle ? 180000 : page==="inbox" ? 30000 : 60000;
+        timer=setTimeout(async ()=>{
+          if (!document.hidden && !pendingRefresh.current) await refreshSnapshot();
+          if(!stopped) schedule();
+        },delay+Math.random()*5000);
+      };
+      schedule();
+      window.addEventListener("pointerdown",activity);
+      window.addEventListener("keydown",activity);
       const onVisible = () => {
-        if (!document.hidden) void refreshSnapshot();
+        if (!document.hidden && !pendingRefresh.current) {activity();void refreshSnapshot();}
       };
       document.addEventListener("visibilitychange", onVisible);
       return () => {
-        clearInterval(timer);
+        stopped=true;clearTimeout(timer);
+        window.removeEventListener("pointerdown",activity);
+        window.removeEventListener("keydown",activity);
         document.removeEventListener("visibilitychange", onVisible);
       };
     }
-  }, [refreshSnapshot, session, tenantId]);
+  }, [refreshSnapshot, session, tenantId,page]);
   async function mutate(method: string, path: string, body?: any) {
     setBusy(true);
     try {
@@ -314,16 +333,18 @@ export default function Workspace() {
     setOrderContact(id);
     setNewOrder(true);
   };
-  const selected = data?.contacts.find((c) => c.id === contactId);
-  const filtered = search.trim()
-    ? data?.contacts
-        .filter((c) =>
-          `${c.name} ${c.phone || ""} ${c.email || ""}`
-            .toLowerCase()
-            .includes(search.toLowerCase()),
-        )
-        .slice(0, 6)
-    : [];
+  const selected = data?.mode==="full" && data.contacts.find((c) => c.id === contactId);
+  const [results,setResults]=useState<{key:string;contacts:Snapshot["contacts"]}|null>(null);
+  const searchKey=JSON.stringify([session?.user.id,tenantId,data?.revision,search]);
+  useEffect(()=>{
+    if(!search.trim() || !tenantId || data?.tenant.role==="client") return;
+    const controller=new AbortController();
+    const timer=setTimeout(()=>void request("directory?q="+encodeURIComponent(search.trim().slice(0,200)),{signal:controller.signal})
+      .then(value=>{if(!controller.signal.aborted)setResults({key:searchKey,contacts:value.contacts.slice(0,6)});})
+      .catch(()=>{}),250);
+    return ()=>{clearTimeout(timer);controller.abort();};
+  },[searchKey,tenantId,search,request,data?.tenant.role]);
+  const filtered=results?.key===searchKey?results.contacts:[];
   function selectClient(id: string) {
     if (id !== tenantId || !id) {
       setTenantId(id);
@@ -486,7 +507,7 @@ export default function Workspace() {
               Loading your workspace…
             </div>
           ) : (
-            data && (
+            data && (data.mode!==mode && !(mode==="contacts" && data.mode==="full") && !contactId && !newOrder ? <div className="muted" role="status">Loading view…</div> : (
               <AppContext.Provider
                 key={JSON.stringify([tenantId,role,data.resources.map(r=>r.id).sort()])}
                 value={{
@@ -520,6 +541,10 @@ export default function Workspace() {
                 {view === "pages" && pages}
                 {view === "studio" && <BotStudio />}
                 {view === "settings" && <SettingsView connectionNotice={facebookNotice} />}
+                {!client && contactId && !selected && <div role="status" className="muted">
+                  {data.mode==="full"?"Contact unavailable.":"Loading contact…"}
+                  <Button onClick={()=>setContactId(null)}>Close</Button>
+                </div>}
                 {!client && selected && (
                   <ContactProfile key={selected.id}
                     contact={selected}
@@ -536,7 +561,7 @@ export default function Workspace() {
                   />
                 )}
               </AppContext.Provider>
-            )
+            ))
           )}
           {!data && !tenantId && !loading && !error && (employee
             ? (view==="pages" ? pages : agency)

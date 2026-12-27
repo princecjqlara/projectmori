@@ -63,7 +63,7 @@ export async function GET(request: Request) {
   return api(() => withTenant(request,async ctx => {
     const id = page.parse(new URL(request.url).searchParams.get("page"));
     return readState(ctx,id,await authorize(ctx,id));
-  },[...roles]));
+  },[...roles],"short"));
 }
 
 // A single bounded Graph page per call. The caller can stop and resume without
@@ -174,5 +174,5 @@ export async function POST(request:Request) {
     const raw = await request.text();
     if (Buffer.byteLength(raw)>1500000) throw new HttpError(413,"The studio draft is too large.");
     return act(ctx,input.parse(JSON.parse(raw)));
-  },[...roles]));
+  },[...roles],"short"));
 }

@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, useRef, type FormEvent } from "react";
 import { ArrowRight, Plus, UserPlus } from "lucide-react";
 import { DateTime } from "luxon";
 import {
@@ -46,6 +46,7 @@ function AgencyPanel({tenantId,role,request,onSelect,navigate}:Props) {
     return ()=>{active=false;};
   },[request,refresh]);
 
+  const creation=useRef<{name:unknown;id:string}|null>(null);
   const submit:Submit=async body=>{
     if(busy)return false;
     setBusy(true);setError("");setMessage("");
@@ -107,7 +108,9 @@ function AgencyPanel({tenantId,role,request,onSelect,navigate}:Props) {
             <div className={s.bar}>
               <h3>Clients & leads</h3>
               <form className={s.row} onSubmit={e=>{
-                const fd=form(e);void submit({action:"create",name:fd.get("name")});
+                const name=form(e).get("name");
+                if(creation.current?.name!==name) creation.current={name,id:crypto.randomUUID()};
+                void submit({action:"create",name,operation:creation.current!.id}).then(ok=>{if(ok)creation.current=null;});
               }}>
                 <input name="name" placeholder="Business name" aria-label="New business name" required minLength={2} maxLength={100}/>
                 <Button variant="primary"><Plus size={15}/> Create client</Button>
@@ -134,7 +137,9 @@ function AgencyPanel({tenantId,role,request,onSelect,navigate}:Props) {
             <h3>Invite a client representative</h3>
             <p>They can prepare the bot, review usage and turn their bots on or off. Only employees can connect Facebook.</p>
             <Invite data={data} submit={submit} client/>
-            {client.members.filter(m=>m.role==="client").map(m=><p key={m.user_id}>{m.name} · {m.email}</p>)}
+            {client.members.filter(m=>m.role==="client").map(m=><p key={m.user_id}>{m.name} · {m.email} <Button variant="ghost" onClick={()=>{
+              if(window.confirm("Revoke this client login?"))void submit({action:"removeClient",userId:m.user_id});
+            }}>Revoke login</Button></p>)}
           </section>}
           <OnboardingEditor key={client.revision} client={client} submit={submit}/>
         </>}
@@ -152,7 +157,11 @@ function AgencyPanel({tenantId,role,request,onSelect,navigate}:Props) {
               return <div key={e.user_id} className={s.line}>
                 <div><strong>{e.name}</strong><p>{roleLabels[e.role]} · {e.email}</p>
                   {e.leader_id && <p>Reports to {data.employees.find(p=>p.user_id===e.leader_id)?.name??employee.name}</p>}</div>
-                {client && <form className={s.row} key={member?.assignments.join(",")??"new"} onSubmit={ev=>{
+                {employee.role==="head" && <Button variant="ghost" onClick={()=>{
+                  if(window.confirm(e.suspended_at?"Restore employee access to the team? Assign clients separately.":"Suspend this employee and revoke access to all clients?"))
+                    void submit({action:"suspend",userId:e.user_id,suspended:!e.suspended_at});
+                }}>{e.suspended_at?"Restore employee":"Suspend employee"}</Button>}
+                {client && !e.suspended_at && <form className={s.row} key={member?.assignments.join(",")??"new"} onSubmit={ev=>{
                   const fd=form(ev);void submit({action:"assign",userId:e.user_id,resources:fd.getAll("resource"),revoke:false});
                 }}>
                   {client.resources.map(r=><label key={r.id}><input type="checkbox" name="resource" value={r.id}
@@ -231,6 +240,7 @@ function Plan({client:c,submit}:{client:Current;submit:Submit}){
           const fd=form(e);
           void submit({action:"plan",plan:fd.get("plan"),amount_minor:amount(fd.get("rate")),
             date:fd.get("date"),grace_days:Number(fd.get("grace")),state:fd.get("state"),
+            cost_limit_usd:fd.get("costLimit")?Number(fd.get("costLimit")):null,
             allowance:fd.get("limit")?Number(fd.get("limit")):null});
         }}>
           <Field label="Plan name"><input required name="plan" minLength={2} maxLength={100} defaultValue={sub?.plan}/></Field>
@@ -242,14 +252,17 @@ function Plan({client:c,submit}:{client:Current;submit:Submit}){
           <Field label="Monthly period starts"><input type="date" required name="date"
             defaultValue={sub?DateTime.fromISO(sub.period_start,{zone:c.timezone}).toISODate()!:today(c.timezone)}/></Field>
           <Field label="Grace days"><input type="number" required name="grace" min={0} max={31} defaultValue={sub?.grace_days??0}/></Field>
-          <Field label="Token allowance" hint="For tracking. Leave blank for no allowance.">
+          <Field label="Token allowance" hint="New calls stop at the recorded limit. Blank leaves tokens uncapped.">
             <input type="number" name="limit" min="1" defaultValue={sub?.allowance??""}/>
+          </Field>
+          <Field label="AI spending limit (USD)" hint="Optional. Unpriced calls block further spending when a limit is set.">
+            <input type="number" name="costLimit" min="0.0001" max="1000000" step="0.0001" defaultValue={sub?.cost_limit_usd??""}/>
           </Field>
           <Button variant="primary">Save monthly plan</Button>
           {sub && <Button type="button" onClick={()=>{
             if(window.confirm("Start the next monthly period on the current renewal date?"))
               void submit({action:"plan",plan:sub.plan,amount_minor:sub.amount_minor,state:"active",
-                allowance:sub.allowance,grace_days:sub.grace_days,date:DateTime.fromISO(sub.period_end,{zone:c.timezone}).toISODate()});
+                allowance:sub.allowance,cost_limit_usd:sub.cost_limit_usd,grace_days:sub.grace_days,date:DateTime.fromISO(sub.period_end,{zone:c.timezone}).toISODate()});
           }} disabled={now<Date.parse(sub.period_end)}>Renew expired period</Button>}
         </form>
       </details>}
@@ -264,6 +277,8 @@ function Plan({client:c,submit}:{client:Current;submit:Submit}){
         {c.role!=="client" && <Stat name="Recorded provider cost" value={costs.length?
           "$"+costs.reduce((n,u)=>n+u.cost!,0).toFixed(6):"—"}/>}
       </div>
+      {sub?.cost_limit_usd && c.role!=="client" && <p>Monthly spending limit ${sub.cost_limit_usd}. Check provider billing for charges that have no price.</p>}
+      {sub?.allowance && tokens>=sub.allowance*0.8 && <p role="alert">{tokens>=sub.allowance?"Monthly token limit reached.":"At least 80% of the token allowance has been used."}</p>}
       {sub?.allowance && <progress value={Math.min(tokens,sub.allowance)} max={sub.allowance} aria-label="Token allowance consumed"/>}
       {["member","admin"].includes(c.role) && <p>Totals cover your assigned Pages only.</p>}
       {!!unmetered && <p>{unmetered} calls have incomplete token counts. Totals include reported tokens only.</p>}

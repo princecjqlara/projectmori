@@ -1,3 +1,4 @@
+import { providerTimeout } from "./deadline";
 import { createHmac } from "node:crypto";
 import { decrypt } from "./crypto";
 import { currentPool, type DB } from "./db";
@@ -40,7 +41,7 @@ export async function graph<T = Record<string, unknown>>(
         : {}),
     },
     body: method !== "GET" ? body : undefined,
-    signal: AbortSignal.timeout(25000),
+    signal: providerTimeout(25000),
   });
   const json = await response.json();
   if (!response.ok || json.error)
