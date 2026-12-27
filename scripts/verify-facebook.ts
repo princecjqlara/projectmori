@@ -24,8 +24,13 @@ async function main() {
       if (app.id !== appId || !app.app_domains?.some(domain => hostname === domain || hostname.endsWith(`.${domain}`))) throw new Error();
       return "credentials accepted and app hostname registered";
     });
-    await check("Meta app Messenger webhook subscription", async () => {
+    await check("Meta webhook destinations and Messenger fields", async () => {
       const subscriptions = await graphPages<{ object: string; callback_url: string; active: boolean; fields: { name: string }[] }>(`${appId}/subscriptions`, appToken);
+      const mismatched = subscriptions.filter(s => !s.active || s.callback_url !== origin + "/api/webhooks/facebook");
+      if (mismatched.length) {
+        failed = true;
+        console.log("FAIL inactive or unexpected webhook destinations", mismatched.map(s => s.object));
+      }
       const pages = subscriptions.filter(subscription => subscription.object === "page");
       const page = pages.find(p => p.callback_url === origin + "/api/webhooks/facebook") ?? pages[0];
       const missing = facebookPageFields.filter(field => !page?.fields?.some(entry =>
@@ -35,7 +40,7 @@ async function main() {
         console.log("FAIL Page subscription", { active: !!page?.active, callbackMatches: page?.callback_url === origin + "/api/webhooks/facebook", missing });
         return null;
       }
-      return "active, correct public callback, all required message fields subscribed";
+      return mismatched.length ? null : `${subscriptions.length} active subscriptions use the public callback, all required message fields subscribed`;
     });
     await check("Public webhook verification and signature rejection", async () => {
       const challenge = randomBytes(16).toString("hex");

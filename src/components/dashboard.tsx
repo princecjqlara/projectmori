@@ -122,7 +122,7 @@ function Stats({ p }: { p: ReturnType<typeof usePerformance> }) {
       note: `${p.totals.orders} paid orders from this month’s inquiries`,
       icon: Wallet,
       values: p.rows.map((r) => r.revenue),
-      color: "#497d68",
+      color: "var(--bottle)",
       tone: "green",
     },
     {
@@ -131,7 +131,7 @@ function Stats({ p }: { p: ReturnType<typeof usePerformance> }) {
       note: "Actual spend on the inquiry dates",
       icon: Target,
       values: p.rows.map((r) => r.spend),
-      color: "#a29368",
+      color: "var(--clay)",
       tone: "sand",
     },
     {
@@ -140,7 +140,7 @@ function Stats({ p }: { p: ReturnType<typeof usePerformance> }) {
       note: `${formatPercent(p.totals.conversionRate)} of ${p.totals.inquiries} inquiries`,
       icon: Users,
       values: p.rows.map((r) => r.customers),
-      color: "#768bb2",
+      color: "var(--pine)",
       tone: "blue",
     },
     {
@@ -149,7 +149,7 @@ function Stats({ p }: { p: ReturnType<typeof usePerformance> }) {
       note: `${formatMoney(p.totals.profit, cur)} after spend & expenses`,
       icon: TrendingUp,
       values: p.rows.map((r) => r.roas || 0),
-      color: "#8a7fa6",
+      color: "var(--vermilion)",
       tone: "lilac",
     },
   ];

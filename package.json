@@ -27,6 +27,7 @@
     "db:schedule": "tsx scripts/install-scheduler.ts",
     "doctor": "tsx scripts/doctor.ts",
     "doctor:facebook": "tsx scripts/verify-facebook.ts",
+    "privacy": "tsx scripts/privacy-requests.ts",
     "worker": "tsx scripts/worker.ts",
     "supabase:init": "supabase init",
     "supabase:link": "supabase link --project-ref qbfizfgytzcuwydjbate"

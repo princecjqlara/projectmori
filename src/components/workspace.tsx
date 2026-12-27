@@ -18,7 +18,6 @@ import {
   ChevronDown,
   LogOut,
   Command,
-  Leaf,
   PanelLeftClose,
   Menu,
   CheckCircle2,
@@ -37,6 +36,7 @@ import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { directUploadThreshold, uploadBucket, uploadLimits } from "@/lib/uploads";
 import { AppContext } from "./context";
+import { MoriLogo } from "./mori-logo";
 import { Button, IconButton, Avatar, Badge } from "./ui";
 import { BusinessDialog } from "./business-profile";
 import { Overview, CalendarView, ReportsView } from "./dashboard";
@@ -312,12 +312,7 @@ export default function Workspace() {
       )}
       <aside className={`sidebar ${sidebar ? "is-open" : ""}`}>
         <Link onClick={() => navigate("overview")} className="brand" href="/" aria-label="Mori home">
-          <span className="brand-mark">
-            <Leaf size={25} />
-          </span>
-          <span>
-            mori<span className="brand-period">.</span>
-          </span>
+          <MoriLogo />
         </Link>
         <button
           className="workspace-picker"

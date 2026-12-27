@@ -1,0 +1,13 @@
+.local
+.claude
+.env*
+.cron-job-org-secret.txt
+.next
+node_modules
+*.tsbuildinfo
+*.log
+test-results
+playwright-report
+coverage
+supabase/.temp
+supabase/.branches

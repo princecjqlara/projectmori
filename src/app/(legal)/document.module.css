@@ -1,0 +1,107 @@
+.page {
+  --measure: min(1080px, 90%);
+  background: var(--bone);
+  color: var(--text);
+  min-height: 100svh;
+  overflow-wrap: anywhere;
+}
+.header, .hero > div, .body, .footer {
+  width: var(--measure);
+  margin-inline: auto;
+}
+.header, .footer, .header nav, .header > a {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+.header, .footer {
+  justify-content: space-between;
+  padding: 22px 0;
+  font-size: 14px;
+}
+.header > a { margin: 0; padding: 0; gap: 6px; }
+.header :global(.mori-logo) { width: 58px; aspect-ratio: 1; }
+.header :global(.mori-logo) img { width: 131%; }
+.header a[aria-current], .page a:hover, .body article a {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  color: var(--bottle);
+}
+.header a[aria-current] { font-weight: 650; text-decoration-color: var(--vermilion); text-decoration-thickness: 2px; }
+.hero { background: var(--bottle); color: var(--bone); position: relative; overflow: hidden; }
+.hero::after {
+  content: "";
+  position: absolute;
+  width: 380px;
+  height: 380px;
+  border-radius: 50%;
+  border: 1px solid var(--dark-line);
+  right: -50px;
+  bottom: -235px;
+  box-shadow: 0 0 0 38px #efe7da0b, 0 0 0 76px #efe7da0b, 0 0 0 114px #efe7da0b;
+  pointer-events: none;
+}
+.hero > div { position: relative; z-index: 1; padding-block: clamp(38px, 6vw, 72px); }
+.hero span { font-size: 12px; letter-spacing: .07em; font-weight: 600; color: var(--on-dark); }
+.hero span::before { content: ""; display:inline-block; width:24px; height:3px; background:var(--vermilion); vertical-align:middle; margin-right:10px; }
+.hero h1 { color: var(--bone); margin: 14px 0; font-size: clamp(35px, 5vw, 58px); letter-spacing: -.04em; line-height: 1.1; }
+.hero p { font-size: 18px; line-height: 1.65; max-width: 660px; }
+.body { display: grid; grid-template-columns: 1fr minmax(0, 740px); gap: 7%; padding-block: 56px 88px; }
+.body nav { display: grid; gap: 11px; position: sticky; top: 32px; align-self: start; font-size: 14px; }
+.body nav strong { color: var(--pine); margin-bottom: 6px; }
+.body article { line-height: 1.75; }
+.body section { scroll-margin-top: 32px; }
+.body section + section { padding-top: 32px; margin-top: 32px; border-top: 1px solid var(--line); }
+.body h2 { font-size: 23px; letter-spacing: -.6px; margin-bottom: 14px; }
+.body p + p, .body li + li { margin-top: 12px; }
+.body ul, .body ol { padding-left: 22px; margin: 12px 0; }
+.body li::marker { color: var(--red-ink); font-weight: 600; }
+.footer { border-top: 1px solid var(--line); color: var(--muted); }
+.form {
+  display: grid;
+  gap: 16px;
+  padding: clamp(16px, 4vw, 28px);
+  border: 1px solid var(--line);
+  background: var(--paper);
+  border-radius: 16px;
+  margin-top: 22px;
+}
+.form label { display: grid; min-width: 0; gap: 6px; font-weight: 600; font-size: 14px; }
+.form input[type="email"], .form textarea, .form select {
+  padding: 10px 12px;
+  min-width: 0;
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--control-line);
+  border-radius: 7px;
+  color: var(--ink);
+  font-weight: 400;
+  font-size: 16px;
+  height: auto;
+}
+.form :is(input, select, textarea):focus-visible { outline: 2px solid var(--bottle); outline-offset: 2px; }
+.form small { line-height: 1.55; }
+.form button { justify-self: start; background: var(--bottle); color: var(--bone); border-radius: 8px; padding: 10px 20px; font-weight: 600; }
+.form button:hover { background: var(--evergreen); }
+.form [role="alert"] { color: var(--red-ink); }
+@media (max-width: 900px) {
+  .hero::after { display: none; }
+  .body { display: block; padding-block: 30px 50px; }
+  .body nav { position: static; margin-bottom: 30px; padding-bottom: 26px; border-bottom: 1px solid var(--line); }
+}
+@media (max-width: 680px) {
+  .header { flex-wrap: wrap; gap: 18px; padding: 18px 0; }
+  .header nav { width: 100%; order: 3; gap: 10px 14px; flex-wrap: wrap; font-size: 13px; }
+  .hero p { font-size: 16px; }
+  .hero span { letter-spacing: .01em; }
+  .body h2 { font-size: 21px; }
+}
+@media print {
+  .page { --measure: 100%; }
+  .header, .footer, .body nav, .hero::after { display: none; }
+  .body { display: block; padding: 20px 0; }
+  .hero > div { padding: 0; }
+  .page, .hero, .hero h1, .hero span { background: white; color: var(--bottle); }
+  .body h2 { break-after: avoid; }
+}

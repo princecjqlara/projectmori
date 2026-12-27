@@ -240,7 +240,7 @@ export const formatDate = (
 ) => DateTime.fromISO(iso).setZone(zone).toFormat(format);
 export function Sparkline({
   values,
-  color = "#478c76",
+  color = "var(--pine)",
 }: {
   values: number[];
   color?: string;

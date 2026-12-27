@@ -89,6 +89,23 @@ All stored money uses integer minor units (centavos for PHP). The current expens
 
 Unknown ratios display **—**, not fabricated zeroes. Refunds remove entire refunded orders from current revenue/customer counts. Recent cohorts have not finished maturing. Qualification counts are exclusive current-stage counts, so converted contacts do not also count in qualified.
 
+## Public policies and privacy requests
+
+Use these public URLs for Mori in the Meta app dashboard.
+
+- [Privacy Policy](https://moriworkspace.vercel.app/privacy-policy)
+- [Terms of Service](https://moriworkspace.vercel.app/terms-of-service)
+- [User data deletion instructions](https://moriworkspace.vercel.app/data-deletion)
+
+Select the deletion **instructions URL** option. This page accepts human requests. It does not implement Meta's signed server callback.
+
+The application operator should regularly check the private inbox from a trusted terminal with the production database and token encryption key configured. No notification email is sent. The inbox is separate from workspace membership and contains untrusted user submissions.
+
+1. Run `npm run privacy` to list pending reference numbers and dates.
+2. Run `npm run privacy -- read <reference>` privately to review a request. Do not paste the output into logs or tickets.
+3. Verify identity and scope through the relevant account or business before disclosing or deleting anything. Review connected assets, workspace records and external storage. Reply to the requester through a verified channel.
+4. When the matter is resolved and the submission no longer needs to be kept, run `npm run privacy -- close <reference>` to erase that inbox entry. This command only removes the submission. It cannot erase a user's account or customer records.
+
 ## Meta setup for live use
 
 1. The production URL and `APP_URL` are `https://moriworkspace.vercel.app`.

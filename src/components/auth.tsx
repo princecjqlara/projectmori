@@ -1,18 +1,26 @@
 "use client";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, Leaf, Loader2, MessageCircle, ShieldCheck } from "lucide-react";
+import Link from "next/link";
+import { ArrowRight, Loader2, MessageCircle, ShieldCheck } from "lucide-react";
+import { MoriLogo } from "./mori-logo";
 import { supabase } from "@/lib/supabase";
 import { Button, Field } from "./ui";
 
 function AuthFrame({ children }: { children: ReactNode }) {
   return <main className="auth-page">
     <aside className="auth-story">
-      <a className="brand" href="/sign-in"><span className="brand-mark"><Leaf size={25} /></span><span>mori<span className="brand-period">.</span></span></a>
+      <Link className="brand" href="/sign-in" aria-label="Mori sign in"><MoriLogo /></Link>
       <div className="auth-story-copy"><span className="eyebrow">A LITTLE SPACE TO GROW</span><h1>Every conversation.<br />A closer connection.</h1><p>A home for your customers, your team, and the moments that move your business forward.</p><div className="auth-story-detail"><MessageCircle size={21} /><span>Conversations, thoughtfully connected.</span></div><div className="auth-story-detail"><ShieldCheck size={21} /><span>Your workspace. Your team’s access.</span></div></div>
       <span className="auth-story-footer">Made for meaningful connections.</span>
     </aside>
-    <section className="auth-main"><div className="auth-card">{children}</div><span className="auth-footnote">Your customer relationships start here.</span></section>
+    <section className="auth-main"><div className="auth-card">{children}</div>
+      <nav className="auth-footnote" aria-label="Policies">
+        <Link href="/privacy-policy">Privacy Policy</Link>
+        <Link href="/terms-of-service">Terms of Service</Link>
+        <Link href="/data-deletion">User data deletion</Link>
+      </nav>
+    </section>
   </main>;
 }
 
